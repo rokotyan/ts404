@@ -1,0 +1,730 @@
+import { LegacyDelay, LegacyVoice } from './legacy-voice.mjs';
+
+const MAX_VOICES = 8;
+const MAX_STEPS = 8192;
+const MAX_DELAY_SECONDS = 4;
+const LEGACY_SAMPLE_RATE = 44100;
+const PCM16_SCALE = 32768;
+const TAU = 2 * Math.PI;
+const MIN_CUTOFF = 40 * 1.05 ** 15;
+const LOG_CUTOFF_RANGE = 64 * Math.log(1.05);
+const FILTER_UPDATE = 8;
+const TABLE_303 = Float32Array.from({length: 1024}, (_, index) => (
+  index < 853 ? 1 - 2 * 0.995 ** index : -1
+));
+
+const WAVES = ['saw', '303', 'square', 'sine', 'triangle', 'noise', 'custom'];
+const MODES = ['mix', 'fm', 'ring', 'sync'];
+const FILTERS = ['lp12', 'lp24', 'hp12', 'bp', 'bypass'];
+const LFO_TARGETS = ['filter', 'cutoff', 'pitch', 'resonance', 'pulseWidth', 'amp'];
+
+function clamp(value, min, max) {
+  return Math.max(min, Math.min(max, value));
+}
+
+function number(value, fallback, min, max) {
+  return Number.isFinite(value) ? clamp(value, min, max) : fallback;
+}
+
+function choice(value, options, fallback) {
+  return options.includes(value) ? value : fallback;
+}
+
+function nativePcm(value, master) {
+  const sample = Math.imul(value, master) >> 6;
+  return (sample < -PCM16_SCALE ? -32767 : Math.min(sample, 32767)) / PCM16_SCALE;
+}
+
+function frequency(note) {
+  return 440 * 2 ** ((note - 69) / 12);
+}
+
+export function createVoice() {
+  return {
+    volume: 0.72,
+    pan: 0,
+    muted: false,
+    steps: Array.from({length: 16}, () => ({note: 45, gate: false, glide: false, accent: false})),
+    oscillators: [
+      {wave: '303', tune: 0, fine: 0, level: 0.9, pulseWidth: 0.5},
+      {wave: 'square', tune: -12, fine: 0, level: 0.24, pulseWidth: 0.5},
+    ],
+    mixMode: 'mix',
+    balance: 0,
+    fmAmount: 0.35,
+    sync: false,
+    filter: {mode: 'lp24', cutoff: 0.55, resonance: 0.6, envAmount: 0.33},
+    filterEnv: {attack: 0.002, decay: 0.16, sustain: 0, release: 0.1},
+    ampEnv: {attack: 0.004, decay: 0.22, sustain: 0.72, release: 0.065},
+    lfo: {wave: 'sine', rate: 1.6, sync: false, amount: 0, target: 'filter'},
+    drive: 0.13,
+    delay: {mix: 0.12, feedback: 0.33, time: 0.75, pingPong: true},
+    gateLength: 0.76,
+  };
+}
+
+export function createProject() {
+  const voice = createVoice();
+  const notes = [33, null, 45, 43, null, 33, 36, null, 33, null, 45, 48, 43, null, 36, 31];
+  voice.steps.forEach((step, index) => {
+    step.gate = notes[index] !== null;
+    step.note = notes[index] ?? 33;
+    step.glide = index === 2 || index === 10 || index === 11;
+  });
+  return {bpm: 124, master: 0.8, voices: [voice]};
+}
+
+function normalizeTable(input) {
+  if ((!Array.isArray(input) && !ArrayBuffer.isView(input)) || input.length < 2) return null;
+  return Float32Array.from(Array.prototype.slice.call(input, 0, 4096), sample => number(sample, 0, -1, 1));
+}
+
+function normalizeOscillator(source, fallback, table) {
+  const tune = number(source.tune, fallback.tune, -48, 48);
+  const fine = number(source.fine, fallback.fine, -100, 100);
+  return {
+    wave: choice(source.wave, WAVES, fallback.wave),
+    tune: tune + fine / 100,
+    ratio: 2 ** ((tune + fine / 100) / 12),
+    fineHz: number(source.fineHz, 0, -5000, 5000),
+    phase: number(source.phase, 0, 0, 0.999999),
+    level: number(source.level, fallback.level, 0, 1),
+    pulseWidth: number(source.pulseWidth, fallback.pulseWidth, 0, 1),
+    table: normalizeTable(source.table) ?? table,
+  };
+}
+
+function normalizeEnvelope(source, fallback, sampleRate) {
+  const rateRatio = LEGACY_SAMPLE_RATE / sampleRate;
+  return {
+    attack: Math.max(1, number(source.attack, fallback.attack, 0, 12) * sampleRate),
+    attackIncrement: Number.isFinite(source.attackIncrement) ? source.attackIncrement * rateRatio : null,
+    decay: Math.max(1, number(source.decay, fallback.decay, 0, 12) * sampleRate),
+    decayMultiplier: Number.isFinite(source.decayMultiplier)
+      ? clamp(source.decayMultiplier, 0, 1) ** rateRatio : null,
+    sustain: number(source.sustain, fallback.sustain, 0, 1),
+    hold: Number.isFinite(source.hold) ? Math.max(0, source.hold * sampleRate) : Infinity,
+    release: Math.max(1, number(source.release, fallback.release, 0, 12) * sampleRate),
+    releaseMultiplier: Number.isFinite(source.releaseMultiplier)
+      ? clamp(source.releaseMultiplier, 0, 0.999999) ** rateRatio : null,
+  };
+}
+
+function makeDriveTable(shape, threshold) {
+  if (!Number.isFinite(shape)) return null;
+  return Float32Array.from({length: 1025}, (_, index) => {
+    if (index === 0) return 0;
+    const amplitude = index / 1024;
+    const decibels = 20 * Math.log10(amplitude);
+    if (shape === 1) return 10 ** (-((-decibels) ** (0.8 + 0.02 * threshold)) / 20);
+    if (decibels <= -25) return amplitude;
+    return 10 ** (((decibels + 25) * 0.1 * (threshold + 1) - 25) / 20);
+  });
+}
+
+function normalizeVoice(source, sampleRate, bpm, tables) {
+  const defaults = createVoice();
+  const oscillators = [0, 1].map(index => normalizeOscillator(
+    source.oscillators?.[index] ?? {},
+    defaults.oscillators[index],
+    tables[index],
+  ));
+  const pan = number(source.pan, defaults.pan, -1, 1);
+  const balance = number(source.balance, defaults.balance, -1, 1);
+  const filter = source.filter ?? {};
+  const lfo = source.lfo ?? {};
+  const delay = source.delay ?? {};
+  const mode = choice(source.mixMode, MODES, defaults.mixMode);
+  const drive = number(source.drive, defaults.drive, 0, 1);
+  const driveGain = 1 + drive * 12;
+  const lfoRate = number(lfo.rate, defaults.lfo.rate, 0, 50);
+  const delayBeats = number(delay.time, defaults.delay.time, 0.03125, 8);
+  const delaySeconds = number(delay.seconds, delayBeats * 60 / bpm, 0.01, MAX_DELAY_SECONDS - 0.01);
+  const delayPan = number(delay.pan, 0, -1, 1);
+  const steps = Array.isArray(source.steps) && source.steps.length ? source.steps : defaults.steps;
+  const legacy = Boolean(filter.legacy);
+  const cutoff = number(filter.cutoff, defaults.filter.cutoff, 0, 1);
+  const cutoffHz = number(filter.cutoffHz, MIN_CUTOFF * Math.exp(LOG_CUTOFF_RANGE * cutoff), 10, 20000);
+  const cutoffPosition = Math.log(cutoffHz / MIN_CUTOFF) / LOG_CUTOFF_RANGE;
+  const driveMix = number(source.driveMix, 0, 0, 1);
+  const resonance = number(filter.resonance, defaults.filter.resonance, 0, 1);
+  const lfoAmount = number(lfo.amount, defaults.lfo.amount, -1, 1);
+  const fmAmount = mode === 'fm' ? number(source.fmAmount, defaults.fmAmount, 0, 1) : 0;
+  const ringAmount = number(source.ringAmount, mode === 'ring' ? 1 : 0, 0, 1);
+  const volume = number(source.volume, defaults.volume, 0, 1);
+  const delayMix = number(delay.mix, defaults.delay.mix, 0, 1);
+  const delayFeedback = number(delay.feedback, defaults.delay.feedback, 0, 0.92);
+
+  return {
+    steps: steps.length <= MAX_STEPS ? steps : steps.slice(0, MAX_STEPS),
+    volume,
+    muted: Boolean(source.muted),
+    leftPan: Math.cos((pan + 1) * Math.PI / 4),
+    rightPan: Math.sin((pan + 1) * Math.PI / 4),
+    osc1: oscillators[0],
+    osc2: oscillators[1],
+    mix1: oscillators[0].level * Math.min(1, 1 - balance),
+    mix2: oscillators[1].level * Math.min(1, 1 + balance),
+    mode,
+    fmDepth: fmAmount * 7,
+    ringAmount,
+    sync: Boolean(source.sync) || mode === 'sync',
+    filterMode: choice(filter.mode, FILTERS, defaults.filter.mode),
+    cutoff: cutoffPosition,
+    resonance,
+    filterAmount: Number.isFinite(filter.envOctaves)
+      ? clamp(filter.envOctaves, -5, 5) * Math.LN2 / LOG_CUTOFF_RANGE
+      : number(filter.envAmount, defaults.filter.envAmount, -1, 1),
+    filterEnv: normalizeEnvelope(source.filterEnv ?? {}, defaults.filterEnv, sampleRate),
+    ampEnv: normalizeEnvelope(source.ampEnv ?? {}, defaults.ampEnv, sampleRate),
+    lfoWave: choice(lfo.wave, WAVES, defaults.lfo.wave),
+    lfoDelta: lfoRate * (lfo.sync ? bpm / 60 : 1) / sampleRate,
+    lfoAmount,
+    lfoTarget: choice(lfo.target, LFO_TARGETS, defaults.lfo.target),
+    driveGain,
+    driveScale: drive > 0 ? 1 / Math.tanh(driveGain) : 1,
+    driveMix,
+    driveTable: !legacy && driveMix > 0 ? makeDriveTable(source.driveCurve, number(source.driveThreshold, 0, 0, 9)) : null,
+    delayMix,
+    delayFeedback,
+    delayFrames: clamp(legacy ? Math.floor(delaySeconds * sampleRate) : Math.round(delaySeconds * sampleRate),
+      1, Math.round(MAX_DELAY_SECONDS * sampleRate) - 1),
+    delayLeftPan: Math.min(1, 1 - delayPan),
+    delayRightPan: Math.min(1, 1 + delayPan),
+    pingPong: delay.pingPong ?? defaults.delay.pingPong,
+    gateLength: number(source.gateLength, defaults.gateLength, 0, 1),
+    legacySettings: legacy ? {
+      balance: Math.round((1 - balance) * 128),
+      volume: Math.round(volume * 128),
+      fmAmount: Math.round(fmAmount * 256),
+      ringAmount: Math.round(ringAmount * 256),
+      cutoff: Math.round(1 + cutoff * 16383),
+      resonance: Math.round((1 - resonance) * 32767),
+      envAmount: Number.isFinite(filter.envOctaves)
+        ? Math.round(filter.envOctaves * 512 / Math.log2(1.05))
+        : Math.round(number(filter.envAmount, defaults.filter.envAmount, -1, 1) * 31500 + 500),
+      lfoAmount: Math.round(lfoAmount * 256),
+      driveShape: source.driveCurve === 1 ? 1 : 2,
+      driveMix: Math.round(driveMix * 128),
+      driveThreshold: Math.round(number(source.driveThreshold, 0, 0, 9)),
+      leftPan: Math.min(1, 1 - pan),
+      rightPan: Math.min(1, 1 + pan),
+      delaySend: Math.round(delayMix * 128),
+      delayFeedback: Math.round(delayFeedback * 128),
+      delayLeftGain: 64 - Math.max(0, Math.round(delayPan * 64)),
+      delayRightGain: 64 + Math.min(0, Math.round(delayPan * 64)),
+    } : null,
+  };
+}
+
+function normalizeProject(project, sampleRate) {
+  const bpm = number(project?.bpm, 124, 1, 999);
+  const table = normalizeTable(project?.wavetable);
+  const tables = [0, 1].map(index => normalizeTable(project?.wavetables?.[index]) ?? table);
+  const sources = Array.isArray(project?.voices) ? project.voices : [];
+  const voices = sources.slice(0, MAX_VOICES).map(source => normalizeVoice(source ?? {}, sampleRate, bpm, tables));
+
+  return {
+    bpm,
+    master: number(project?.master ?? project?.masterVolume, 0.8, 0, 1),
+    voices,
+    hasLegacyVoices: voices.some((voice) => voice.legacySettings),
+    modernVoiceCount: voices.filter((voice) => !voice.legacySettings).length,
+    steps: Math.max(1, ...voices.map(voice => voice.steps.length)),
+  };
+}
+
+class Envelope {
+  value = 0;
+  stage = 'idle';
+  delta = 0;
+  sustain = 0;
+  hold = Infinity;
+
+  trigger(config) {
+    this.stage = 'attack';
+    this.delta = (1 - this.value) / config.attack;
+  }
+
+  release(config) {
+    if (this.stage !== 'idle' && this.stage !== 'release') {
+      this.stage = 'release';
+      this.delta = this.value / config.release;
+    }
+  }
+
+  tick(config) {
+    switch (this.stage) {
+      case 'attack':
+        this.value += this.delta;
+        if (this.value >= 1 - 1e-12) {
+          this.value = 1;
+          this.stage = 'decay';
+          this.sustain = config.sustain;
+          this.delta = (1 - this.sustain) / config.decay;
+        }
+        break;
+      case 'decay':
+        this.value = config.decayMultiplier === null
+          ? this.value - this.delta : this.value * config.decayMultiplier;
+        if (this.value <= this.sustain + 1e-8) {
+          this.value = this.sustain;
+          this.stage = 'sustain';
+          this.hold = config.hold;
+        }
+        break;
+      case 'sustain':
+        this.value += (config.sustain - this.value) * 0.01;
+        if (--this.hold <= 0) this.release(config);
+        break;
+      case 'release':
+        this.value = config.releaseMultiplier === null
+          ? this.value - this.delta : this.value * config.releaseMultiplier;
+        if (this.value <= 1e-5) {
+          this.value = 0;
+          this.stage = 'idle';
+        }
+        break;
+    }
+    return this.value;
+  }
+}
+
+function phaseCorrection(phase, delta) {
+  if (phase < delta) {
+    const position = phase / delta;
+    return position + position - position * position - 1;
+  }
+  if (phase > 1 - delta) {
+    const position = (phase - 1) / delta;
+    return position * position + position + position + 1;
+  }
+  return 0;
+}
+
+function sampleWave(wave, phase, delta, width, table, noise) {
+  switch (wave) {
+    case 'square': {
+      const edge = phase - width;
+      return (edge < 0 ? 1 : -1) + phaseCorrection(phase, delta)
+        - phaseCorrection(edge < 0 ? edge + 1 : edge, delta);
+    }
+    case 'sine':
+      return Math.sin(TAU * phase);
+    case 'triangle':
+      return 1 - 4 * Math.abs(phase - 0.5);
+    case 'noise':
+      return noise;
+    case 'custom': {
+      if (!table) return Math.sin(TAU * phase);
+      const position = phase * table.length;
+      const index = Math.floor(position);
+      return table[index] + (table[(index + 1) % table.length] - table[index]) * (position - index);
+    }
+    case '303':
+      return TABLE_303[Math.floor(phase * 1024)];
+    default:
+      return 1 - 2 * phase + phaseCorrection(phase, delta);
+  }
+}
+
+class FilterStage {
+  integral1 = 0;
+  integral2 = 0;
+  a1 = 1;
+  a2 = 0;
+  a3 = 0;
+  damping = 1;
+
+  setCoefficients(cutoff, damping, sampleRate) {
+    const frequency = clamp(cutoff, 0.5, sampleRate * 0.44);
+    const g = Math.tan(Math.PI * frequency / sampleRate);
+    this.damping = damping;
+    this.a1 = 1 / (1 + g * (g + this.damping));
+    this.a2 = g * this.a1;
+    this.a3 = g * this.a2;
+  }
+
+  tick(input, mode) {
+    const difference = input - this.integral2;
+    const band = this.a1 * this.integral1 + this.a2 * difference;
+    const low = this.integral2 + this.a2 * this.integral1 + this.a3 * difference;
+    this.integral1 = 2 * band - this.integral1;
+    this.integral2 = 2 * low - this.integral2;
+
+    if (mode === 'hp12') return input - this.damping * band - low;
+    if (mode === 'bp') return band * this.damping;
+    return low;
+  }
+}
+
+class Voice {
+  constructor(config, sampleRate, index) {
+    this.sampleRate = sampleRate;
+    this.seed = (0x4f1bbcdc + 0x9e3779b9 * index) >>> 0;
+    this.setConfig(config);
+    this.reset();
+  }
+
+  reset() {
+    const config = this.config;
+    this.noise = this.seed;
+    this.amp = new Envelope();
+    this.filterEnv = new Envelope();
+    this.filter1 = new FilterStage();
+    this.filter2 = new FilterStage();
+    this.phase1 = config.osc1.phase;
+    this.phase2 = config.osc2.phase;
+    this.lfoPhase = 0;
+    this.filterCountdown = 0;
+    this.smoothCutoff = config.cutoff;
+    this.smoothVolume = config.muted ? 0 : config.volume;
+    this.pitch = frequency(45);
+    this.targetPitch = this.pitch;
+    this.pitchDelta = 0;
+    this.gateCountdown = 0;
+    this.slideToGate = false;
+    this.accent = false;
+    this.delayIndex = 0;
+    this.delayLeft?.fill(0);
+    this.delayRight?.fill(0);
+    this.left = 0;
+    this.right = 0;
+  }
+
+  setConfig(config) {
+    this.config = config;
+    if (config.delayMix > 0 && (!this.delayLeft || config.delayFrames >= this.delayLeft.length)) {
+      const frames = 2 ** Math.ceil(Math.log2(config.delayFrames + 1));
+      const left = new Float32Array(frames);
+      const right = new Float32Array(frames);
+      if (this.delayLeft) {
+        const offset = this.delayIndex;
+        const previousSize = this.delayLeft.length;
+        left.set(this.delayLeft.subarray(offset));
+        left.set(this.delayLeft.subarray(0, offset), previousSize - offset);
+        right.set(this.delayRight.subarray(offset));
+        right.set(this.delayRight.subarray(0, offset), previousSize - offset);
+        this.delayIndex = previousSize;
+      }
+      this.delayLeft = left;
+      this.delayRight = right;
+    }
+  }
+
+  beginStep(position, frames) {
+    const config = this.config;
+    const index = position % config.steps.length;
+    const step = config.steps[index];
+    const next = config.steps[(index + 1) % config.steps.length];
+    const continues = this.slideToGate;
+    this.slideToGate = Boolean(step?.gate && step.glide && next?.gate);
+    this.gateCountdown = 0;
+    this.pitchDelta = 0;
+
+    if (!step?.gate) {
+      this.release();
+      return;
+    }
+
+    this.pitch = frequency(number(step.note, 45, 0, 127));
+    this.targetPitch = this.pitch;
+    if (step.glide) {
+      this.targetPitch = frequency(number(step.glideTo ?? next?.note, 45, 0, 127));
+      this.pitchDelta = (this.targetPitch - this.pitch) / frames;
+    }
+    this.accent = step.accent;
+    if (!continues) {
+      this.amp.trigger(config.ampEnv);
+      this.filterEnv.trigger(config.filterEnv);
+    }
+    this.gateCountdown = step.glide ? Infinity : Math.max(1, frames * config.gateLength);
+  }
+
+  release() {
+    this.gateCountdown = 0;
+    this.slideToGate = false;
+    this.amp.release(this.config.ampEnv);
+    this.filterEnv.release(this.config.filterEnv);
+  }
+
+  randomSample() {
+    let next = this.noise;
+    next ^= next << 13;
+    next ^= next >>> 17;
+    next ^= next << 5;
+    this.noise = next >>> 0;
+    return this.noise / 0x80000000 - 1;
+  }
+
+  tick() {
+    const config = this.config;
+    if (this.gateCountdown > 0 && --this.gateCountdown <= 0) this.release();
+    const amp = this.amp.tick(config.ampEnv);
+    const filterEnv = this.filterEnv.tick(config.filterEnv);
+    const lfo = config.lfoAmount === 0 ? 0 : config.lfoAmount * sampleWave(
+      config.lfoWave, this.lfoPhase, config.lfoDelta, 0.5, null, 0,
+    );
+    this.lfoPhase += config.lfoDelta;
+    if (this.lfoPhase >= 1) this.lfoPhase -= Math.floor(this.lfoPhase);
+    let input = 0;
+
+    if (amp > 0) {
+      input = this.synth(config, lfo, filterEnv) * amp;
+      if (config.lfoTarget === 'amp') input *= 1 - Math.max(0, lfo);
+      if (this.accent) input *= 1.2;
+      if (config.driveTable) {
+        const position = clamp(Math.abs(input), 0, 1) * 1024;
+        const index = Math.min(1023, Math.floor(position));
+        const left = config.driveTable[index];
+        const right = config.driveTable[index + 1];
+        const driven = Math.sign(input) * (left + (right - left) * (position - index));
+        input += (driven - input) * config.driveMix;
+      } else if (config.driveGain > 1) {
+        input = Math.tanh(input * config.driveGain) * config.driveScale;
+      }
+    }
+
+    const targetVolume = config.muted ? 0 : config.volume;
+    this.smoothVolume += (targetVolume - this.smoothVolume) * 0.015;
+    let left = input * config.leftPan;
+    let right = input * config.rightPan;
+
+    if (config.delayMix > 0) {
+      const delaySize = this.delayLeft.length;
+      const readIndex = (this.delayIndex + delaySize - config.delayFrames) % delaySize;
+      const wetLeft = this.delayLeft[readIndex];
+      const wetRight = this.delayRight[readIndex];
+      if (config.pingPong) {
+        this.delayLeft[this.delayIndex] = wetRight * config.delayFeedback;
+        this.delayRight[this.delayIndex] = (left + right) * 0.65 + wetLeft * config.delayFeedback;
+      } else {
+        this.delayLeft[this.delayIndex] = left + wetLeft * config.delayFeedback;
+        this.delayRight[this.delayIndex] = right + wetRight * config.delayFeedback;
+      }
+      if (++this.delayIndex === delaySize) this.delayIndex = 0;
+      left += wetLeft * config.delayMix * config.delayLeftPan;
+      right += wetRight * config.delayMix * config.delayRightPan;
+    }
+
+    this.left = left * this.smoothVolume;
+    this.right = right * this.smoothVolume;
+  }
+
+  synth(config, lfo, filterEnv) {
+    const pitchBend = config.lfoTarget === 'pitch' && lfo !== 0 ? 2 ** lfo : 1;
+    const pitch = this.pitch * pitchBend;
+    const delta1 = clamp((pitch * config.osc1.ratio + config.osc1.fineHz) / this.sampleRate, 0.000001, 0.45);
+    const delta2 = clamp((pitch * config.osc2.ratio + config.osc2.fineHz) / this.sampleRate, 0.000001, 0.45);
+    const pulseOffset = config.lfoTarget === 'pulseWidth' ? lfo * 0.4 : 0;
+    const noise = config.osc1.wave === 'noise' || config.osc2.wave === 'noise' ? this.randomSample() : 0;
+    const second = sampleWave(config.osc2.wave, this.phase2, delta2,
+      clamp(config.osc2.pulseWidth + pulseOffset, 0.01, 0.99), config.osc2.table, noise);
+    const first = sampleWave(config.osc1.wave, this.phase1, delta1,
+      clamp(config.osc1.pulseWidth + pulseOffset, 0.01, 0.99), config.osc1.table, noise);
+
+    const carrierDelta = delta1 * (1 + second * config.fmDepth * config.osc2.level);
+    this.phase1 += carrierDelta;
+    this.phase2 += delta2;
+    if (this.phase1 >= 1 || this.phase1 < 0) {
+      this.phase1 -= Math.floor(this.phase1);
+      if (config.sync) this.phase2 = config.osc2.phase;
+    }
+    if (this.phase2 >= 1) this.phase2 -= 1;
+    if (this.pitchDelta > 0) this.pitch = Math.min(this.targetPitch, this.pitch + this.pitchDelta);
+    if (this.pitchDelta < 0) this.pitch = Math.max(this.targetPitch, this.pitch + this.pitchDelta);
+
+    let input = first * config.mix1 + second * config.mix2;
+    if (config.mode === 'fm') input = first * config.osc1.level;
+    else input /= Math.max(1, config.mix1 + config.mix2);
+    if (config.ringAmount > 0) {
+      const ring = first * second * config.osc1.level * config.osc2.level;
+      input += (ring - input) * config.ringAmount;
+    }
+
+    if (config.filterMode === 'bypass') return input;
+    if (--this.filterCountdown <= 0) {
+      this.filterCountdown = FILTER_UPDATE;
+      const cutoffLfo = config.lfoTarget === 'filter' || config.lfoTarget === 'cutoff' ? lfo * 0.46 : 0;
+      const resonanceLfo = config.lfoTarget === 'resonance' ? lfo * 0.7 : 0;
+      this.smoothCutoff += (config.cutoff - this.smoothCutoff) * 0.12;
+      const cutoffPosition = clamp(this.smoothCutoff + filterEnv * config.filterAmount
+        + cutoffLfo + (this.accent ? 0.08 : 0), -0.22, 1.35);
+      const cutoff = MIN_CUTOFF * Math.exp(LOG_CUTOFF_RANGE * cutoffPosition);
+      const resonance = clamp(config.resonance + resonanceLfo, 0, 1);
+      const damping = 1.92 - 1.72 * resonance;
+      this.filter1.setCoefficients(cutoff, damping, this.sampleRate);
+      if (config.filterMode === 'lp24') {
+        this.filter2.setCoefficients(cutoff, 1.23, this.sampleRate);
+      }
+    }
+    const filtered = this.filter1.tick(input, config.filterMode);
+    if (config.filterMode === 'lp24') return this.filter2.tick(filtered, 'lp12');
+    return filtered;
+  }
+}
+
+export class SynthEngine {
+  step = -1;
+  cycle = 0;
+  playing = false;
+  samplesToStep = 0;
+
+  constructor(sampleRate, project = createProject()) {
+    if (!Number.isFinite(sampleRate) || sampleRate < 8000 || sampleRate > 384000) {
+      throw new RangeError('Sample rate must be between 8000 Hz and 384000 Hz.');
+    }
+    this.sampleRate = sampleRate;
+    this.voices = [];
+    this.setProject(project, {reset: true});
+  }
+
+  setProject(project, {reset = false} = {}) {
+    const normalized = normalizeProject(project, this.sampleRate);
+    const previousStepLength = this.samplesPerStep;
+    this.project = normalized;
+    this.samplesPerStep = normalized.hasLegacyVoices
+      ? Math.trunc(661_500 / normalized.bpm) * this.sampleRate / LEGACY_SAMPLE_RATE
+      : this.sampleRate * 60 / (normalized.bpm * 4);
+    this.steps = normalized.steps;
+    this.voices = normalized.voices.map((config, index) => {
+      const existing = reset ? null : this.voices[index];
+      const VoiceType = config.legacySettings ? LegacyVoice : Voice;
+      if (!(existing instanceof VoiceType)) return new VoiceType(config, this.sampleRate, index);
+      existing.setConfig(config);
+      return existing;
+    });
+
+    const delays = new Map();
+    for (const voice of this.voices) {
+      const { config } = voice;
+      if (!config.legacySettings) continue;
+      voice.delay = null;
+      if (!config.legacySettings.delaySend) continue;
+      const key = LegacyDelay.key(config);
+      const delay = delays.get(key) ?? (reset ? undefined : this.legacyDelays?.get(key)) ?? new LegacyDelay(config);
+      voice.delay = delay;
+      delays.set(key, delay);
+    }
+    this.legacyDelays = delays;
+
+    if (reset) {
+      this.samplesToStep = 0;
+      this.step = -1;
+      this.cycle = 0;
+    } else if (previousStepLength && this.samplesToStep > 0) {
+      this.samplesToStep *= this.samplesPerStep / previousStepLength;
+    }
+  }
+
+  start() {
+    if (this.playing) return;
+    for (const voice of this.voices) voice.reset();
+    for (const delay of this.legacyDelays.values()) delay.reset();
+    this.step = -1;
+    this.cycle = 0;
+    this.samplesToStep = 0;
+    this.playing = true;
+  }
+
+  stop() {
+    this.playing = false;
+    this.step = -1;
+    this.cycle = 0;
+    this.samplesToStep = 0;
+    for (const voice of this.voices) voice.release();
+  }
+
+  render(left, right) {
+    const level = this.project.master * 0.75 / Math.sqrt(Math.max(1, this.project.modernVoiceCount));
+    const nativeMaster = Math.round(this.project.master * 256);
+
+    for (let frame = 0; frame < left.length; frame++) {
+      if (this.playing) {
+        if (this.samplesToStep <= 0) {
+          this.samplesToStep += this.samplesPerStep;
+          if (++this.step >= this.steps) {
+            this.step = 0;
+            this.cycle++;
+          }
+          for (const voice of this.voices) voice.beginStep(this.step, this.samplesPerStep);
+        }
+        this.samplesToStep--;
+      }
+
+      let leftSample = 0;
+      let rightSample = 0;
+      let nativeLeft = 0;
+      let nativeRight = 0;
+      for (const voice of this.voices) {
+        voice.tick();
+        if (voice.config.legacySettings) {
+          nativeLeft += voice.left;
+          nativeRight += voice.right;
+        } else {
+          leftSample += voice.left;
+          rightSample += voice.right;
+        }
+      }
+      for (const delay of this.legacyDelays.values()) {
+        delay.tick();
+        nativeLeft += delay.wetLeft;
+        nativeRight += delay.wetRight;
+      }
+      const leftOutput = leftSample * level + nativePcm(nativeLeft, nativeMaster);
+      const rightOutput = rightSample * level + nativePcm(nativeRight, nativeMaster);
+      if (right) {
+        left[frame] = clamp(leftOutput, -1, 1);
+        right[frame] = clamp(rightOutput, -1, 1);
+      } else {
+        left[frame] = clamp((leftOutput + rightOutput) * 0.5, -1, 1);
+      }
+    }
+  }
+}
+
+export function renderWav(project, {sampleRate = 44100, loops = 1, tail = 0} = {}) {
+  const rate = Math.round(sampleRate);
+  const engine = new SynthEngine(rate, project);
+  const loopCount = Math.round(number(loops, 1, 1, 16));
+  const tailFrames = Math.round(number(tail, 0, 0, 12) * rate);
+  const musicFrames = Math.ceil(engine.samplesPerStep * engine.steps * loopCount);
+  const frames = musicFrames + tailFrames;
+  const pcmBytes = frames * 4;
+  if (pcmBytes > 128 * 1024 * 1024) throw new RangeError('Choose fewer loops or a lower WAV sample rate.');
+
+  const wav = new ArrayBuffer(44 + pcmBytes);
+  const header = new DataView(wav);
+  const pcmScale = engine.project.hasLegacyVoices ? PCM16_SCALE : 32767;
+  for (const [offset, id] of [[0, 'RIFF'], [8, 'WAVE'], [12, 'fmt '], [36, 'data']]) {
+    for (let index = 0; index < 4; index++) header.setUint8(offset + index, id.charCodeAt(index));
+  }
+  header.setUint32(4, 36 + pcmBytes, true);
+  header.setUint32(16, 16, true);
+  header.setUint16(20, 1, true);
+  header.setUint16(22, 2, true);
+  header.setUint32(24, rate, true);
+  header.setUint32(28, rate * 4, true);
+  header.setUint16(32, 4, true);
+  header.setUint16(34, 16, true);
+  header.setUint32(40, pcmBytes, true);
+
+  const left = new Float32Array(4096);
+  const right = new Float32Array(left.length);
+  engine.start();
+  let position = 0;
+
+  while (position < frames) {
+    if (position === musicFrames) engine.stop();
+    const boundary = position < musicFrames ? musicFrames : frames;
+    const size = Math.min(left.length, boundary - position);
+    engine.render(left.subarray(0, size), right.subarray(0, size));
+    for (let frame = 0; frame < size; frame++) {
+      const offset = 44 + (position + frame) * 4;
+      header.setInt16(offset, Math.min(32767, Math.round(left[frame] * pcmScale)), true);
+      header.setInt16(offset + 2, Math.min(32767, Math.round(right[frame] * pcmScale)), true);
+    }
+    position += size;
+  }
+  return wav;
+}

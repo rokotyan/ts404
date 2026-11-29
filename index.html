@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#131418">
+    <title>TS-404 Web Synth</title>
+    <meta name="description" content="A browser synth and step sequencer with support for original TS-404 patterns.">
+    <link rel="stylesheet" href="./style.css">
+    <script type="module" src="./app.mjs"></script>
+  </head>
+  <body>
+    <main class="instrument">
+      <header class="instrument-header">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></div>
+          <div>
+            <h1>TS<span>–</span>404</h1>
+            <p>Web synthesizer</p>
+          </div>
+        </div>
+        <div class="file-actions">
+          <button id="open" type="button">Open pattern</button>
+          <input id="file" type="file" accept=".pat,.json" hidden>
+          <button id="save" type="button">Save project</button>
+          <button id="export" type="button" class="outlined">Export WAV</button>
+        </div>
+      </header>
+
+      <section class="synth-rack" aria-label="Synth parameters">
+        <div class="track-picker">
+          <div id="tracks" class="tracks" role="group" aria-label="Synth tracks"></div>
+          <button id="add-track" type="button">Add track</button>
+        </div>
+        <div class="synth" id="synth"></div>
+      </section>
+
+      <section class="transport surface" aria-label="Transport">
+        <div class="transport-controls">
+          <div class="tempo">
+            <span>Tempo</span>
+            <input id="tempo-slider" type="range" min="1" max="999" step="1" value="128" aria-label="Tempo slider">
+            <span class="tempo-field"><input id="tempo" type="number" inputmode="numeric" min="1" max="999" step="1" value="128" aria-label="Tempo in beats per minute"><span>BPM</span></span>
+          </div>
+          <div class="transport-buttons">
+            <button id="play" class="play" type="button" aria-keyshortcuts="Space" title="Play (Space)"><span class="play-symbol" aria-hidden="true"></span>Play</button>
+            <button id="stop" class="stop" type="button" title="Stop playback" disabled><span class="stop-symbol" aria-hidden="true"></span>Stop</button>
+          </div>
+          <div id="master-control"></div>
+        </div>
+        <div class="scope" aria-label="Output oscilloscope">
+          <canvas id="scope" aria-hidden="true"></canvas>
+          <span class="scope-state"><i aria-hidden="true"></i><span id="scope-state">Stopped</span></span>
+          <span id="position" class="scope-position" aria-hidden="true">01 / 16</span>
+        </div>
+      </section>
+
+      <section class="sequencer surface" aria-labelledby="sequencer-heading">
+        <div class="sequencer-header">
+          <div>
+            <h2 id="sequencer-heading">Step sequencer</h2>
+            <p id="project-name" class="project-name">Initial pattern</p>
+          </div>
+          <div class="pattern-tools">
+            <label class="library field-inline" for="library">Pattern library<select id="library"><option value="">Choose a pattern</option></select></label>
+            <label for="pattern" class="field-inline">Pattern<select id="pattern" aria-label="Pattern to edit"></select></label>
+            <button id="add-pattern" type="button">Add pattern</button>
+            <button id="arrangement" type="button" aria-pressed="false" title="Use the song order for playback and WAV export" hidden>Song mode</button>
+          </div>
+        </div>
+        <label id="song-field" class="song-field" for="song-order" hidden><span>Song order</span><input id="song-order" type="text" inputmode="text" placeholder="1, 2, 1" spellcheck="false"></label>
+        <div class="track-bar">
+          <div class="step-tools" role="group" aria-label="Step editing">
+            <button id="shift-left" type="button" title="Move the pattern one step earlier">Shift left</button>
+            <button id="shift-right" type="button" title="Move the pattern one step later">Shift right</button>
+            <button id="randomize" type="button" title="Randomize notes, gates, and slides on this track">Randomize</button>
+          </div>
+        </div>
+        <div class="step-scroll" tabindex="0" aria-label="16-step editor">
+          <table class="step-table">
+            <thead id="step-head"></thead>
+            <tbody id="steps"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <footer class="instrument-footer">
+        <p id="status" role="status" aria-live="polite"></p>
+        <span><kbd>Space</kbd> Play / stop</span>
+      </footer>
+    </main>
+  </body>
+</html>

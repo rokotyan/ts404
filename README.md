@@ -1,11 +1,20 @@
 # TS-404 Web
 
-From the workspace root, run `node web/serve.mjs` and open `http://127.0.0.1:4040` in a browser that supports AudioWorklet. The app uses local files and has no package dependencies. Pass a port after the command to use another port.
+Run these commands from the app directory with Node.js 20.19+ or 22.12+ and pnpm 10.
 
-Press **Play** or **Space** to hear the initial pattern. Choose one of the 16 supplied patterns from **Pattern library**, or use **Open pattern** to load an original `V1.0A` `.pat` file. Edit notes, gates, slides, and the selected track's synth parameters while playing. A slide targets the next step's pitch.
+```sh
+pnpm install
+pnpm dev
+```
 
-**Song mode** uses the loaded or edited song order. **Export WAV** renders one pass of the selected pattern or song, followed by an effects tail. **Save project** writes editable `.ts404.json` files that can be reopened in this web app.
+Open [the local development server](http://127.0.0.1:4040) in a browser that supports AudioWorklet. Use `pnpm dev --port 4041` if port 4040 is busy. Run `pnpm build` to generate `dist/`, then `pnpm preview` to try the production build at [the local preview server](http://127.0.0.1:4173).
 
-The browser engine reproduces the original timing, fixed-point oscillators and filters, envelope, distortion, and stereo delay for imported patterns. One full 44.1 kHz stereo cycle of each of the 16 bundled patterns matched the original executable's renderer sample for sample. The original exporter can omit part of the last stereo buffer. The web export writes the full cycle and an effects tail.
+**Open folder** gives quick access to the `.pat` files in a local folder and its subfolders. The browser remembers a snapshot of the last folder’s patterns across reloads. Open the folder again to pick up changes on disk. The project, selected pattern, and selected track autosave in this browser and reopen when you return to the app.
 
-Run `node web/compare-audio.mjs '303 Sequence.raw' '303 Sequence.pat' --lag-ms 0` to compare an original Windows RAW export with the web renderer. The report measures the samples in the shared portion of the two recordings.
+Press **Play sequence** or **Space** to loop the pattern sequence in order, or **Play selected pattern** to audition a single tile. Select a tile to edit it. **Open** and the folder dropdown load `.pat` files into the selected tile. **Open** also accepts saved `.ts404.json` projects. A loaded pattern keeps its voices, original tempo, and waveforms. Click a step’s note to choose its pitch on the chromatic circle. **+** and **−** move the current pitch up or down an octave and leave the circle open. Drag the envelope handles or use the arrow keys to edit them.
+
+Drag tiles to reorder them across rows. Drag **+** between tiles to insert a blank pattern, or click it to append one. Drop `.pat` files directly into the sequence to insert them. Right-click a tile or press **Shift+F10** to duplicate, move, or remove it. A duplicate keeps the pattern name and has its own editable notes, synth settings, and tempo. Lock the tempo in the transport to apply one BPM to the whole sequence. **Export WAV** renders one pass of the sequence, followed by an effects tail. **Save** downloads a `.ts404.json` file with the patterns, synth settings, tempos, and slot order.
+
+The browser engine reproduces the original timing, fixed-point oscillators and filters, envelope, distortion, and stereo delay for imported patterns. One full 44.1 kHz stereo cycle of each of the 16 supplied patterns matched the original executable's renderer sample for sample. The original exporter can omit part of the last stereo buffer. The web export writes the full cycle and an effects tail.
+
+Run `node compare-audio.mjs '303 Sequence.raw' '../303 Sequence.pat' --lag-ms 0` from the app directory to compare an original Windows RAW export with the web renderer. The report measures the samples in the shared portion of the two recordings.

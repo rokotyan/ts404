@@ -1,0 +1,437 @@
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import SynthRack from './SynthRack.jsx';
+import Transport from './Transport.jsx';
+import StepSequencer from './StepSequencer.jsx';
+import PatternSequence from './PatternSequence.jsx';
+import PatternSources from './PatternSources.jsx';
+import {
+  addImportedPatterns, addPattern, addVoice, bpmForPattern, changePatternTempo, createSession,
+  duplicatePatternSlot, engineProject, maxPatterns, maxSongEntries, maxTracks, movePatternSlot,
+  openProject, patchForPattern, removePatternSlot, replacePattern, setPatternVoices, setVoiceParameter, stepCount,
+} from './project.mjs';
+import { useAudioTransport } from './useAudioTransport.js';
+import { restoreProjectAutosave, useProjectAutosave } from './useProjectAutosave.js';
+
+const Rack = memo(SynthRack);
+const intervals = [0, 3, 5, 7, 10, 12, 15, 19, 24];
+
+function createEditor() {
+  const restored = restoreProjectAutosave();
+  return { ...(restored ?? { session: createSession(), trackIndex: 0, slotIndex: 0 }), revision: 0 };
+}
+
+function selectSlot(editor, slotIndex, session = editor.session) {
+  const patternIndex = session.playlist[slotIndex];
+  if (patternIndex === undefined || (session === editor.session && slotIndex === editor.slotIndex)) return editor;
+  return {
+    ...editor,
+    session,
+    slotIndex,
+    trackIndex: Math.min(editor.trackIndex, patchForPattern(session, patternIndex).voices.length - 1),
+    revision: editor.revision + (session === editor.session ? 0 : 1),
+  };
+}
+
+function download(data, type, extension, title) {
+  const url = URL.createObjectURL(new Blob([data], { type }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = (title.replace(/[\\/:*?"<>|]/g, '-') || 'ts404') + extension;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+async function renderExport(project) {
+  const worker = new Worker(new URL('../wav-worker.mjs', import.meta.url), { type: 'module' });
+  try {
+    const last = project.segments?.at(-1) ?? project;
+    const tail = last.voices.some((voice) => voice.delay.mix > 0.03) ? 2 : 0.4;
+    return await new Promise((resolve, reject) => {
+      worker.onmessage = ({ data }) => data.error ? reject(new Error(data.error)) : resolve(data.buffer);
+      worker.onerror = () => reject(new Error('The WAV renderer could not start.'));
+      worker.postMessage({ project, tail });
+    });
+  } finally {
+    worker.terminate();
+  }
+}
+
+export default function App() {
+  const [{ session, trackIndex, slotIndex, revision }, setEditor] = useState(createEditor);
+  const [theme, setTheme] = useState(() => document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light');
+  const [projectVersion, setProjectVersion] = useState(0);
+  const [status, setStatus] = useState({ message: '', error: false });
+  const [exporting, setExporting] = useState(false);
+  const [playbackMode, setPlaybackMode] = useState('sequence');
+  const inputRef = useRef(null);
+  const importVersion = useRef(0);
+  const patternImports = useRef(new Map());
+
+  const { playlist } = session;
+  const patternIndex = playlist[slotIndex];
+  const sequenceProject = useMemo(() => engineProject(session, session.playlist), [session]);
+  const selectedProject = useMemo(() => engineProject(session, [patternIndex]), [session, patternIndex]);
+  const sequenceRevision = revision + ':sequence';
+  const patternRevision = revision + ':pattern:' + patternIndex;
+  const previewing = playbackMode === 'pattern';
+  const reportError = useCallback((message) => setStatus({ message, error: true }), []);
+  useProjectAutosave({ session, slotIndex, trackIndex }, reportError);
+  const audio = useAudioTransport(previewing ? selectedProject : sequenceProject,
+    previewing ? patternRevision : sequenceRevision, reportError);
+  const { play, stop, playing, starting } = audio;
+  const editedPattern = session.patterns[patternIndex];
+  const { voices, wavetable, wavetables } = patchForPattern(session, patternIndex);
+  const steps = editedPattern.tracks[trackIndex];
+  const activeSlot = audio.position < 0 ? -1 : previewing ? slotIndex : Math.floor(audio.position / stepCount);
+  const playingPattern = playlist[activeSlot];
+  const activeStep = playingPattern === patternIndex
+    ? audio.position % stepCount
+    : null;
+  const tempoPattern = playingPattern ?? patternIndex;
+  const bpm = bpmForPattern(session, tempoPattern);
+  const tempoLocked = session.tempoLock != null;
+  const availableSlots = Math.min(maxPatterns - session.patterns.length, maxSongEntries - playlist.length);
+
+  const playSource = useCallback((mode) => {
+    if (starting) return;
+    setPlaybackMode(mode);
+    if (!playing) {
+      play(mode === 'pattern'
+        ? { project: selectedProject, resetRevision: patternRevision }
+        : { project: sequenceProject, resetRevision: sequenceRevision });
+    }
+  }, [starting, playing, play, selectedProject, patternRevision, sequenceProject, sequenceRevision]);
+
+  useLayoutEffect(() => {
+    const root = document.documentElement;
+    root.dataset.theme = theme;
+    const pageColor = getComputedStyle(root).getPropertyValue('--page').trim();
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', pageColor);
+    try {
+      localStorage.setItem('ts404-theme', theme);
+    } catch {}
+  }, [theme]);
+
+  useEffect(() => {
+    function handleSpace(event) {
+      if (event.code !== 'Space' || event.repeat || event.defaultPrevented
+        || event.target instanceof Element && event.target.closest('input, select, button, textarea, [contenteditable], [role="listbox"], [role="menu"], [popover]')) return;
+
+      event.preventDefault();
+      if (playing) stop();
+      else playSource('sequence');
+    }
+
+    document.addEventListener('keydown', handleSpace);
+    return () => document.removeEventListener('keydown', handleSpace);
+  }, [playSource, stop, playing]);
+
+  const loadPattern = useCallback(async (filename, read, targetIndex) => {
+    if (!/\.pat$/i.test(filename)) {
+      reportError('Choose an original .pat file to load into the selected pattern.');
+      return;
+    }
+    const version = importVersion.current;
+    const request = Symbol();
+    patternImports.current.set(targetIndex, request);
+    const currentRequest = () => version === importVersion.current && patternImports.current.get(targetIndex) === request;
+    try {
+      const bytes = await read();
+      if (!currentRequest()) return;
+      const imported = openProject(filename, bytes);
+      setEditor((current) => {
+        const next = replacePattern(current.session, targetIndex, imported);
+        const editing = current.session.playlist[current.slotIndex] === targetIndex;
+        return {
+          ...current,
+          session: next,
+          trackIndex: editing ? Math.min(current.trackIndex, imported.voices.length - 1) : current.trackIndex,
+          revision: current.revision + 1,
+        };
+      });
+      let message = 'Loaded ' + filename + ' · ' + imported.bpm + ' BPM';
+      if (imported.patterns.length > 1) message += ' · First pattern in the file’s playback order';
+      setStatus({ message, error: false });
+    } catch (error) {
+      if (currentRequest()) reportError(error.message || 'The pattern could not be opened.');
+    }
+  }, [reportError]);
+
+  const dropPatterns = useCallback(async (files, gap) => {
+    if (availableSlots <= 0) return;
+    const version = importVersion.current;
+    const results = await Promise.allSettled(files.slice(0, availableSlots)
+      .map(async (file) => openProject(file.name, await file.arrayBuffer())));
+    if (version !== importVersion.current) return;
+
+    const imports = results.flatMap((result) => result.status === 'fulfilled' ? [result.value] : []);
+    if (!imports.length) {
+      reportError(results[0]?.reason?.message || 'These patterns could not be opened.');
+      return;
+    }
+    setEditor((current) => {
+      const at = Math.min(gap, current.session.playlist.length);
+      const next = addImportedPatterns(current.session, imports, at);
+      return next === current.session ? current : selectSlot(current, at, next);
+    });
+    const skipped = files.length - imports.length;
+    const message = 'Added ' + (imports.length === 1 ? imports[0].title : imports.length + ' patterns')
+      + (skipped ? ' · ' + skipped + ' skipped' : '');
+    setStatus({ message, error: false });
+  }, [availableSlots, reportError]);
+
+  async function loadSession(file) {
+    const version = ++importVersion.current;
+    patternImports.current.clear();
+    try {
+      const next = openProject(file.name, await file.arrayBuffer());
+      if (version !== importVersion.current) return;
+      importVersion.current++;
+      patternImports.current.clear();
+      setEditor((current) => ({
+        session: next.playlist.length ? next : { ...next, playlist: [0] },
+        trackIndex: 0, slotIndex: 0, revision: current.revision + 1,
+      }));
+      setProjectVersion((value) => value + 1);
+      setStatus({ message: 'Loaded ' + file.name, error: false });
+    } catch (error) {
+      if (version === importVersion.current) reportError(error.message || 'The project could not be opened.');
+    }
+  }
+
+  function chooseFile(event) {
+    const input = event.currentTarget;
+    const [file] = input.files;
+    if (!file) return;
+    input.value = '';
+    if (/\.pat$/i.test(file.name)) loadPattern(file.name, () => file.arrayBuffer(), patternIndex);
+    else loadSession(file);
+  }
+
+  function saveProject() {
+    download(JSON.stringify(session, null, 2), 'application/json', '.ts404.json', session.title);
+    setStatus({ message: 'Project saved.', error: false });
+  }
+
+  async function exportWav() {
+    setExporting(true);
+    setStatus({ message: 'Rendering WAV…', error: false });
+    try {
+      const buffer = await renderExport(sequenceProject);
+      download(buffer, 'audio/wav', '.wav', session.title);
+      setStatus({ message: 'WAV exported.', error: false });
+    } catch (error) {
+      reportError(error.message || 'WAV export failed.');
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  function setTempo(nextBpm) {
+    setEditor((current) => bpmForPattern(current.session, tempoPattern) === nextBpm ? current : {
+      ...current, session: changePatternTempo(current.session, tempoPattern, nextBpm),
+    });
+  }
+
+  function toggleTempoLock() {
+    setEditor((current) => ({
+      ...current,
+      session: {
+        ...current.session,
+        tempoLock: current.session.tempoLock == null ? bpmForPattern(current.session, tempoPattern) : null,
+      },
+    }));
+  }
+
+  function setMaster(master) {
+    setEditor((current) => ({ ...current, session: { ...current.session, master } }));
+  }
+
+  const selectTrack = useCallback((index) => {
+    setEditor((current) => ({ ...current, trackIndex: index }));
+  }, []);
+
+  const newTrack = useCallback(() => {
+    setEditor((current) => {
+      const index = current.session.playlist[current.slotIndex];
+      const count = patchForPattern(current.session, index).voices.length;
+      return count >= maxTracks ? current : {
+        ...current, session: addVoice(current.session, index), trackIndex: count,
+      };
+    });
+  }, []);
+
+  const updateVoice = useCallback((edit) => {
+    setEditor((current) => {
+      const index = current.session.playlist[current.slotIndex];
+      const voices = patchForPattern(current.session, index).voices
+        .map((voice, index) => index === current.trackIndex ? edit(voice) : voice);
+      return { ...current, session: setPatternVoices(current.session, index, voices) };
+    });
+  }, []);
+
+  const toggleMute = useCallback(() => {
+    updateVoice((voice) => ({ ...voice, muted: !voice.muted }));
+  }, [updateVoice]);
+
+  const editParameter = useCallback((path, value) => {
+    updateVoice((voice) => setVoiceParameter(voice, path, value));
+  }, [updateVoice]);
+
+  const chooseSlot = useCallback((index) => {
+    setEditor((current) => selectSlot(current, index));
+  }, []);
+
+  const addSlot = useCallback((gap) => {
+    setEditor((current) => {
+      const source = current.session.playlist[current.slotIndex];
+      const next = addPattern(current.session, source, gap);
+      return next === current.session ? current : selectSlot(current, gap, next);
+    });
+  }, []);
+
+  const moveSlot = useCallback((from, gap) => {
+    setEditor((current) => {
+      const next = movePatternSlot(current.session, from, gap);
+      return next === current.session ? current : selectSlot(current, gap > from ? gap - 1 : gap, next);
+    });
+  }, []);
+
+  const duplicateSlot = useCallback((index) => {
+    setEditor((current) => {
+      const next = duplicatePatternSlot(current.session, index);
+      return next === current.session ? current : selectSlot(current, index + 1, next);
+    });
+  }, []);
+
+  const removeSlot = useCallback((index) => {
+    patternImports.current.clear();
+    setEditor((current) => {
+      const next = removePatternSlot(current.session, index);
+      if (next === current.session) return current;
+      const target = current.slotIndex > index ? current.slotIndex - 1 : current.slotIndex;
+      return selectSlot(current, Math.min(target, next.playlist.length - 1), next);
+    });
+  }, []);
+
+  const updateSteps = useCallback((edit) => {
+    setEditor((current) => {
+      const index = current.session.playlist[current.slotIndex];
+      const patterns = current.session.patterns.map((pattern, patternNumber) => {
+        if (patternNumber !== index) return pattern;
+        return {
+          ...pattern,
+          tracks: pattern.tracks.map((track, trackNumber) => trackNumber === current.trackIndex ? edit(track) : track),
+        };
+      });
+      return { ...current, session: { ...current.session, patterns } };
+    });
+  }, []);
+
+  const editStep = useCallback((index, key, value) => {
+    updateSteps((track) => track.map((step, position) => position === index ? { ...step, [key]: value } : step));
+  }, [updateSteps]);
+
+  function shiftSteps(direction) {
+    updateSteps((track) => direction < 0
+      ? [...track.slice(1), track[0]]
+      : [track.at(-1), ...track.slice(0, -1)]);
+  }
+
+  function randomizeSteps() {
+    const next = steps.map((step, index) => {
+      const note = 36 + intervals[Math.floor(Math.random() * intervals.length)];
+      const gate = index === 0 || Math.random() < 0.72;
+      return { ...step, note, gate, glide: gate && Math.random() < 0.17 };
+    });
+    updateSteps(() => next);
+  }
+
+  return (
+    <main className="instrument">
+      <header className="instrument-header">
+        <h1 className="brand">TS<span>404</span></h1>
+        <div className="file-actions">
+          <button id="open" type="button" aria-label="Open pattern or project" onClick={() => inputRef.current.click()}>Open</button>
+          <input id="file" ref={inputRef} type="file" accept=".pat,.json" hidden onChange={chooseFile} />
+          <PatternSources patternIndex={patternIndex} onLoadPattern={loadPattern} onError={reportError} />
+          <button id="save" type="button" aria-label="Save project" onClick={saveProject}>Save</button>
+          <button id="export" type="button" disabled={exporting} onClick={exportWav}>Export WAV</button>
+          <button className="theme-switch" type="button" aria-label="Dark mode" aria-pressed={theme === 'dark'}
+            title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+            onClick={() => setTheme((current) => current === 'dark' ? 'light' : 'dark')}>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6"
+              strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              {theme === 'dark' ? (
+                <>
+                  <circle cx="12" cy="12" r="4" />
+                  <path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19m0-14-1.5 1.5m-11 11L5 19" />
+                </>
+              ) : <path d="M20.8 15.5A9 9 0 0 1 8.5 3.2 9 9 0 1 0 20.8 15.5Z" />}
+            </svg>
+          </button>
+        </div>
+        <Transport
+          bpm={bpm}
+          theme={theme}
+          tempoKey={tempoLocked ? 'global' : tempoPattern}
+          tempoLocked={tempoLocked}
+          onToggleTempoLock={toggleTempoLock}
+          master={session.master}
+          projectVersion={projectVersion}
+          onTempoChange={setTempo}
+          onMasterChange={setMaster}
+          audio={audio}
+          playbackMode={playbackMode}
+          onPlay={playSource}
+        />
+      </header>
+
+      <PatternSequence
+        projectVersion={projectVersion}
+        playlist={playlist}
+        patterns={session.patterns}
+        selectedSlot={slotIndex}
+        activeSlot={activeSlot}
+        canAdd={availableSlots > 0}
+        canDuplicate={availableSlots > 0}
+        onSelectSlot={chooseSlot}
+        onAddSlot={addSlot}
+        onMoveSlot={moveSlot}
+        onDuplicateSlot={duplicateSlot}
+        onRemoveSlot={removeSlot}
+        onDropFiles={dropPatterns}
+      />
+
+      <StepSequencer
+        title={editedPattern.name ?? (patternIndex === 0 ? session.title : '')}
+        steps={steps}
+        activeStep={activeStep}
+        voices={voices}
+        trackIndex={trackIndex}
+        canAddTrack={voices.length < maxTracks}
+        onTrackChange={selectTrack}
+        onAddTrack={newTrack}
+        onToggleMute={toggleMute}
+        onStepChange={editStep}
+        onShift={shiftSteps}
+        onRandomize={randomizeSteps}
+      />
+
+      <Rack
+        voices={voices}
+        trackIndex={trackIndex}
+        wavetable={wavetable}
+        wavetables={wavetables}
+        onParameterChange={editParameter}
+      />
+
+      <footer className="instrument-footer">
+        <p id="status" role="status" aria-live="polite" data-error={status.error}>{status.message}</p>
+        <span><kbd>Space</kbd> Play sequence / stop</span>
+      </footer>
+    </main>
+  );
+}

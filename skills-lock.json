@@ -1,0 +1,26 @@
+{
+  "version": 2,
+  "skills": {
+    "audio-ui": {
+      "source": "ouestlabs/audio-ui",
+      "commit": "20a6f15f0d738be6768e52a94afcc97b76b9ea53",
+      "sourceType": "github",
+      "skillPath": "skills/audio-ui/SKILL.md",
+      "computedHash": "080ccbc759c42ec428721b0103a578b97c2ac443647333c12d921627d689dfb6"
+    },
+    "design": {
+      "source": "ouestlabs/audio-ui",
+      "commit": "20a6f15f0d738be6768e52a94afcc97b76b9ea53",
+      "sourceType": "github",
+      "skillPath": "skills/design/SKILL.md",
+      "computedHash": "3eb53557e2354b293eb2470b9b913c6d3d86689994adffd0831f5992c772072b"
+    },
+    "web-audio": {
+      "source": "ouestlabs/audio-ui",
+      "commit": "20a6f15f0d738be6768e52a94afcc97b76b9ea53",
+      "sourceType": "github",
+      "skillPath": "skills/web-audio/SKILL.md",
+      "computedHash": "9fd09e3e6beaf2f84ee8e763f46eb1b5b8909798fc87e22a7f477ea441cc5a9b"
+    }
+  }
+}

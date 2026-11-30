@@ -1,9 +1,9 @@
-import {SynthEngine} from './synth-core.mjs';
+import {createPlaybackEngine} from './synth-core.mjs';
 
 class TS404Processor extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.engine = new SynthEngine(sampleRate, {voices: []});
+    this.engine = createPlaybackEngine(sampleRate, {voices: []});
     this.lastPosition = '';
     this.port.onmessage = ({data}) => {
       try {

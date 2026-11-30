@@ -234,6 +234,12 @@ function normalizeProject(project, sampleRate) {
   };
 }
 
+function stepLength(project, sampleRate) {
+  return project.hasLegacyVoices
+    ? Math.trunc(661_500 / project.bpm) * sampleRate / LEGACY_SAMPLE_RATE
+    : sampleRate * 60 / (project.bpm * 4);
+}
+
 class Envelope {
   value = 0;
   stage = 'idle';
@@ -579,13 +585,14 @@ export class SynthEngine {
     this.setProject(project, {reset: true});
   }
 
-  setProject(project, {reset = false} = {}) {
-    const normalized = normalizeProject(project, this.sampleRate);
+  setProject(project, options) {
+    this.setNormalizedProject(normalizeProject(project, this.sampleRate), options);
+  }
+
+  setNormalizedProject(normalized, {reset = false} = {}) {
     const previousStepLength = this.samplesPerStep;
     this.project = normalized;
-    this.samplesPerStep = normalized.hasLegacyVoices
-      ? Math.trunc(661_500 / normalized.bpm) * this.sampleRate / LEGACY_SAMPLE_RATE
-      : this.sampleRate * 60 / (normalized.bpm * 4);
+    this.samplesPerStep = stepLength(normalized, this.sampleRate);
     this.steps = normalized.steps;
     this.voices = normalized.voices.map((config, index) => {
       const existing = reset ? null : this.voices[index];
@@ -683,19 +690,127 @@ export class SynthEngine {
   }
 }
 
+class PlaybackEngine {
+  constructor(sampleRate, project) {
+    this.engine = new SynthEngine(sampleRate, {voices: []});
+    this.setProject(project, {reset: true});
+  }
+
+  get step() {
+    return this.engine.step < 0 ? -1 : this.segments[this.segment].offset + this.engine.step;
+  }
+
+  get cycle() {
+    return this.segments.length === 1 ? this.engine.cycle : this.sequenceCycle;
+  }
+
+  get playing() {
+    return this.engine.playing;
+  }
+
+  get voices() {
+    return this.engine.voices;
+  }
+
+  setProject(project, {reset = false} = {}) {
+    const sources = Array.isArray(project?.segments) ? project.segments : [project];
+    let offset = 0;
+    let frames = 0;
+    const segments = sources.map((source) => {
+      const settings = normalizeProject(source, this.engine.sampleRate);
+      const length = stepLength(settings, this.engine.sampleRate) * settings.steps;
+      const entry = {settings, offset, length};
+      offset += settings.steps;
+      frames += length;
+      return entry;
+    });
+    if (!segments.length || offset > MAX_STEPS) {
+      throw new RangeError('Choose a sequence with between 1 and 8192 steps.');
+    }
+
+    const previous = this.segments;
+    const stable = previous?.length === segments.length && (
+      segments.length === 1 || previous.every((entry, index) => entry.settings.steps === segments[index].settings.steps)
+    );
+    this.segments = segments;
+    this.steps = offset;
+    this.framesPerCycle = frames;
+    const restart = reset || !stable;
+    if (restart) {
+      this.segment = 0;
+      this.sequenceCycle = 0;
+    }
+    const active = segments[this.segment];
+    this.engine.setNormalizedProject(active.settings, {reset: restart});
+    this.remaining = this.engine.samplesToStep + (active.settings.steps - this.engine.step - 1) * this.engine.samplesPerStep;
+  }
+
+  start() {
+    if (this.playing) return;
+    const first = this.segments[0];
+    if (this.segment !== 0) this.engine.setNormalizedProject(first.settings);
+    this.segment = 0;
+    this.sequenceCycle = 0;
+    this.engine.start();
+    this.remaining = first.length;
+  }
+
+  stop() {
+    this.engine.stop();
+    this.sequenceCycle = 0;
+  }
+
+  advance() {
+    // Keep fractional frames from the finished segment on the sample clock.
+    const carry = this.remaining;
+    if (++this.segment === this.segments.length) {
+      this.segment = 0;
+      this.sequenceCycle++;
+    }
+    const next = this.segments[this.segment];
+    this.engine.stop();
+    this.engine.setNormalizedProject(next.settings);
+    this.engine.start();
+    this.engine.samplesToStep = carry;
+    this.remaining = next.length + carry;
+  }
+
+  render(left, right, onChunk) {
+    if (this.segments.length === 1 || !this.playing) {
+      this.engine.render(left, right);
+      onChunk?.(0, left.length, this.engine.project.hasLegacyVoices);
+      return;
+    }
+
+    for (let offset = 0; offset < left.length;) {
+      if (this.remaining <= 0) this.advance();
+      const size = Math.min(left.length - offset, Math.ceil(this.remaining));
+      const end = offset + size;
+      if (offset === 0 && end === left.length) this.engine.render(left, right);
+      else this.engine.render(left.subarray(offset, end), right?.subarray(offset, end));
+      onChunk?.(offset, size, this.engine.project.hasLegacyVoices);
+      this.remaining -= size;
+      offset = end;
+    }
+  }
+}
+
+export function createPlaybackEngine(sampleRate, project = createProject()) {
+  return new PlaybackEngine(sampleRate, project);
+}
+
 export function renderWav(project, {sampleRate = 44100, loops = 1, tail = 0} = {}) {
   const rate = Math.round(sampleRate);
-  const engine = new SynthEngine(rate, project);
+  const engine = createPlaybackEngine(rate, project);
   const loopCount = Math.round(number(loops, 1, 1, 16));
   const tailFrames = Math.round(number(tail, 0, 0, 12) * rate);
-  const musicFrames = Math.ceil(engine.samplesPerStep * engine.steps * loopCount);
+  const musicFrames = Math.ceil(engine.framesPerCycle * loopCount);
   const frames = musicFrames + tailFrames;
   const pcmBytes = frames * 4;
   if (pcmBytes > 128 * 1024 * 1024) throw new RangeError('Choose fewer loops or a lower WAV sample rate.');
 
   const wav = new ArrayBuffer(44 + pcmBytes);
   const header = new DataView(wav);
-  const pcmScale = engine.project.hasLegacyVoices ? PCM16_SCALE : 32767;
   for (const [offset, id] of [[0, 'RIFF'], [8, 'WAVE'], [12, 'fmt '], [36, 'data']]) {
     for (let index = 0; index < 4; index++) header.setUint8(offset + index, id.charCodeAt(index));
   }
@@ -713,17 +828,20 @@ export function renderWav(project, {sampleRate = 44100, loops = 1, tail = 0} = {
   const right = new Float32Array(left.length);
   engine.start();
   let position = 0;
+  function writeChunk(start, length, hasLegacyVoices) {
+    const scale = hasLegacyVoices ? PCM16_SCALE : 32767;
+    for (let frame = start; frame < start + length; frame++) {
+      const offset = 44 + (position + frame) * 4;
+      header.setInt16(offset, Math.min(32767, Math.round(left[frame] * scale)), true);
+      header.setInt16(offset + 2, Math.min(32767, Math.round(right[frame] * scale)), true);
+    }
+  }
 
   while (position < frames) {
     if (position === musicFrames) engine.stop();
     const boundary = position < musicFrames ? musicFrames : frames;
     const size = Math.min(left.length, boundary - position);
-    engine.render(left.subarray(0, size), right.subarray(0, size));
-    for (let frame = 0; frame < size; frame++) {
-      const offset = 44 + (position + frame) * 4;
-      header.setInt16(offset, Math.min(32767, Math.round(left[frame] * pcmScale)), true);
-      header.setInt16(offset + 2, Math.min(32767, Math.round(right[frame] * pcmScale)), true);
-    }
+    engine.render(left.subarray(0, size), right.subarray(0, size), writeChunk);
     position += size;
   }
   return wav;

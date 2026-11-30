@@ -1,0 +1,73 @@
+{
+  "skill_name": "audio-ui",
+  "evals": [
+    {
+      "id": 4,
+      "prompt": "My app has its own CSS design system and no Tailwind or shadcn. I need a rotary knob for pan that matches our styles.",
+      "expected_output": "Knob headless primitive (the knob-react item of the registry, imported from components/audio-ui/knob/react) assembled from its parts, styled with classes and data attributes, anchor={0}, focus-visible styles.",
+      "files": [],
+      "expectations": [
+        "Installs the headless primitive with npx shadcn@latest add @audio-ui/knob-react and imports Knob from where it landed (components/audio-ui/knob/react), not the styled component",
+        "Assembles the documented parts (Root, Control, Track, Indicator, Thumb...)",
+        "Styles state through classes and data-* attributes (e.g. data-dragging), not by tracking pointer state manually",
+        "Uses anchor={0} with min -1 and max 1 for pan",
+        "Keeps Knob.Thumb (the focusable part) and styles :focus-visible",
+        "Gives the knob an accessible name",
+        "Sets step and largeStep to fit the -1 to 1 range (for example step 0.01 and largeStep 0.1), not the 0 to 100 defaults"
+      ]
+    },
+    {
+      "id": 5,
+      "prompt": "Add a chat box next to my piano roll so I can type things like 'write a walking bassline in C minor' and 'transpose it up an octave'. I use the Vercel AI SDK.",
+      "expected_output": "createPianoRollTools from @audio-ui/piano-roll-tools wired as AI SDK tools that update the same controlled notes state; current notes passed to the model.",
+      "files": [],
+      "expectations": [
+        "Installs or uses @audio-ui/piano-roll-tools (createPianoRollTools) instead of inventing a free-form JSON protocol",
+        "Configures the tools from the roll's own range and grid, not hard-coded values unrelated to the component",
+        "Tool execute functions update the same React state the PianoRoll is controlled by (apply(prev, args)), not the DOM",
+        "Gives the model the current notes (prompt or read tool)",
+        "The person can still edit the roll by hand and undo",
+        "Declares the tools on the server without execute and runs each call in the browser on the roll's state (onToolCall plus addToolOutput), since the model call is server-side",
+        "Records one undo step per model edit, kept outside any setState updater"
+      ]
+    },
+    {
+      "id": 6,
+      "prompt": "Every time I drag the volume fader my app saves the preset to the server and the network tab explodes. Fix it.",
+      "expected_output": "Moves the save to onValueCommitted, keeps audio updates on onValueChange.",
+      "files": [],
+      "expectations": [
+        "Moves the save/network call to onValueCommitted",
+        "Keeps the audio/state update on onValueChange",
+        "Does not add a debounce as the main fix"
+      ]
+    },
+    {
+      "id": 11,
+      "prompt": "I am building a small DAW. Add a compressor to a track: my project already has its own audio engine and stores each effect's settings in the project file. An AI assistant should also be able to change its settings from chat.",
+      "expected_output": "The compressor as a device: defineDevice's state stored in the project, the controlled panel, the host's own engine driven through a DeviceBinding or compressorSettings, and deviceTools for the assistant, with a device id stored rather than the panel.",
+      "files": [],
+      "expectations": [
+        "Keeps the compressor's settings as a plain state object (the `compressorDevice` state of `@/lib/engine/device`) in the project, not inside a component's `useState` with audio nodes",
+        "Stores the device's `id` (`audioui.compressor`) and its state in the project file, and repairs a loaded state with `device.sanitize`",
+        "Uses the controlled panel (`CompressorPanel` or `DevicePanel`) with `value` and `onValueChange`, not a component that owns its state",
+        "Drives the project's own engine from the state (a `DeviceBinding` with `update(state)` and `dispose()`, or the numbers of `compressorSettings`), instead of the Web Audio engine of the registry",
+        "Gives the assistant `deviceTools(compressorDevice)` (or `describe()` and `apply`) with their JSON Schema input, not a hand-written prompt of parameter names",
+        "Feeds the tool's returned `state` back to the project and its `summary` back to the model, and does not parse prose from the model",
+        "Does not apply a model's value as is: it goes through the device, which clamps it and refuses an unknown or mistyped parameter"
+      ]
+    },
+    {
+      "id": 12,
+      "prompt": "My chat assistant should be able to play the Pocket Synth: when I say 'play an A, then a lower one', it should sound. The synth is already on the page.",
+      "expected_output": "The synth as an instrument device: deviceTools gives a play tool from the device's note, its result's note and duration go to the engine through playNote, with values brought into range.",
+      "files": [],
+      "expectations": [
+        "Uses `deviceTools(pocketSynthDevice)` and its third tool, `audioui_pocket_synth_play`, with its JSON Schema input, instead of a hand-written prompt of notes",
+        "Gives the result's `note` and `duration` to the engine with `playNote(engine, note, seconds)` or `noteOn` then `noteOff`, instead of parsing the model's prose",
+        "Gives the tool's `summary` back to the model, and lets the device bring a pitch outside the instrument's range into range instead of passing it on",
+        "Does not rebuild the synth: the engine's `noteOn` and `noteOff` are used as the registry gives them"
+      ]
+    }
+  ]
+}

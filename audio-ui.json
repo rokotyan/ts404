@@ -1,0 +1,6 @@
+{
+  "framework": "react",
+  "root": "src",
+  "style": "nova",
+  "theme": true
+}

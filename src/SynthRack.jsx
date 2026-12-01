@@ -1,11 +1,19 @@
+import { useState } from 'react';
+import { ENVELOPE_CURVE_RATE, envelopeCurveProgress, readEnvelopeCurve } from '../envelope-curve.mjs';
+import Select from './components/Select.jsx';
 import { Envelope } from './components/audio-ui/envelope/react';
 import { Knob } from './components/audio-ui/knob/react';
+import TrackEffects from './TrackEffects.jsx';
+import Waveform from './Waveform.jsx';
 
 const percent = (value) => Math.round(value * 100) + '%';
 const unit = (name) => (value) => Number(value.toFixed(2)) + ' ' + name;
-const seconds = unit('s');
 const maxEnvelopeTime = 4;
 const envelopeTimeStep = 0.001;
+const seconds = (value) => value > 0 && value < envelopeTimeStep ? '<1 ms' : Number(value.toFixed(3)) + ' s';
+const defaultNoteDuration = 1;
+const noteDurations = [0.25, 0.5, defaultNoteDuration, 2, 4, 8, 16, 24].map((value) => ({ value, label: seconds(value) }));
+const envelopeHandleSize = 24;
 const panText = (value) => value === 0 ? 'Center' : percent(Math.abs(value)) + (value < 0 ? ' L' : ' R');
 const blendText = (value) => percent((1 - value) / 2) + ' A';
 const range = (path, label, min, max, step, display = percent) => ({ path, label, min, max, step, display });
@@ -71,12 +79,13 @@ const outputParameters = [
   range('drive', 'Distortion', 0, 1, 0.01),
 ];
 
-function KnobParameter({ label, labelPrefix, value, min, max, step, display, onChange }) {
+function KnobParameter({ label, labelPrefix, value, min, max, step, scale, display, onChange }) {
   const numericValue = Number.parseFloat(value);
   const inputValue = Number.isFinite(numericValue) ? Math.max(min, Math.min(max, numericValue)) : (min + max) / 2;
   const anchor = min < 0 && max > 0 ? 0 : undefined;
   const largeStep = Math.max(step, Math.round((max - min) / (10 * step)) * step);
-  const marks = [min, anchor ?? (min + max) / 2, max];
+  const midpoint = scale === 'log' ? Math.sqrt(min * max) : (min + max) / 2;
+  const marks = [min, anchor ?? midpoint, max];
 
   return (
     <Knob.Root
@@ -88,6 +97,7 @@ function KnobParameter({ label, labelPrefix, value, min, max, step, display, onC
       largeStep={largeStep}
       dragMode="vertical"
       anchor={anchor}
+      scale={scale}
       onValueChange={onChange}
     >
       <Knob.Control className="knob-control">
@@ -174,18 +184,20 @@ function SynthParameter({ parameter, voice, wavetable, wavetables, onParameterCh
   return <KnobParameter {...parameter} labelPrefix={group} value={value} onChange={change} />;
 }
 
-const minStageWidth = 0.09;
-const durationWidth = 1 - 4 * minStageWidth;
 const clamp = (value, max = 1) => Math.max(0, Math.min(max, value));
 const duration = (value) => Number.isFinite(value) ? Math.max(0, value) : 0;
 const roundEnvelopeTime = (value) => Math.round(value / envelopeTimeStep) * envelopeTimeStep;
-const spokenTime = (value) => Number(value.toFixed(3)) + ' seconds';
+const spokenTime = (value) => value > 0 && value < envelopeTimeStep
+  ? 'Less than one millisecond'
+  : Number(value.toFixed(3)) + ' seconds';
+const isDecayOff = (voice) => voice.filter.legacy && voice.ampEnv.decayMultiplier === 1
+  && readEnvelopeCurve(voice.ampEnv.decayCurve) === undefined;
 
-function EnvelopeHandle({ index, label, time, valueText, description }) {
+function EnvelopeHandle({ index, label, time, maxTime, valueText, description, offset, point, elapsed }) {
   const timeAttributes = time === undefined ? undefined : {
     'aria-orientation': 'horizontal',
-    'aria-valuemax': maxEnvelopeTime,
-    'aria-valuenow': clamp(time, maxEnvelopeTime),
+    'aria-valuemax': maxTime,
+    'aria-valuenow': clamp(time, maxTime),
   };
 
   // The curve draws its fixed endpoints without handles, so let Tab reach
@@ -197,92 +209,240 @@ function EnvelopeHandle({ index, label, time, valueText, description }) {
       aria-label={label}
       aria-description={description}
       getAriaValueText={() => valueText ?? spokenTime(time)}
-      render={(props) => <div {...props} {...timeAttributes} tabIndex={0} />}
+      render={(props) => (
+        <div
+          {...props}
+          {...timeAttributes}
+          style={{ ...props.style, marginLeft: offset }}
+          data-coordinate={seconds(elapsed) + ' · ' + percent(point.y)}
+          data-align={point.x < 0.16 ? 'start' : point.x > 0.84 ? 'end' : undefined}
+          data-below={point.y > 0.8 || undefined}
+          tabIndex={0}
+        />
+      )}
     />
   );
 }
 
-function EnvelopePlot({ envelope, onParameterChange }) {
+function originalCurve(envelope, stage, legacy) {
+  if (stage.name !== 'decay' && stage.name !== 'release') return undefined;
+  const multiplier = envelope[stage.name + 'Multiplier'];
+  if (!legacy && !Number.isFinite(multiplier)) return undefined;
+  // Approximate the native stage over the duration represented by the knobs.
+  const rate = multiplier > 0 && multiplier < 1
+    ? 44_100 * stage.time * Math.log(multiplier)
+    : Math.log(stage.name === 'decay' ? Math.max(stage.y, 0.00003) : 0.01);
+  return readEnvelopeCurve(rate / ENVELOPE_CURVE_RATE);
+}
+
+function EnvelopeCurveHandle({ index, stage, from, to, onReset }) {
+  const label = stage.name[0].toUpperCase() + stage.name.slice(1) + ' curve';
+  const x = (from.x + to.x) / 2;
+  const y = from.y + (to.y - from.y) * envelopeCurveProgress(0.5, from.curve);
+  const magnitude = Math.round((stage.override ?? 0) * 100);
+  const readout = stage.override === undefined ? 'Original curve' : `Curve ${magnitude > 0 ? '+' : ''}${magnitude}%`;
+
+  function reset(event) {
+    event.preventDefault();
+    event.stopPropagation();
+    onReset();
+  }
+
+  return (
+    <Envelope.Segment
+      className="envelope-curve"
+      index={index}
+      aria-label={label}
+      aria-orientation="vertical"
+      aria-description="Drag vertically or use Up and Down to bend. Double-click or press Delete to restore the original curve."
+      getAriaValueText={() => readout}
+      render={(props) => (
+        <div
+          {...props}
+          data-coordinate={readout}
+          data-align={x < 0.16 ? 'start' : x > 0.84 ? 'end' : undefined}
+          data-below={y > 0.8 || undefined}
+          tabIndex={0}
+          onDoubleClickCapture={reset}
+          onKeyDownCapture={(event) => {
+            if (event.key === 'Delete' || event.key === 'Backspace') reset(event);
+          }}
+        />
+      )}
+    />
+  );
+}
+
+function EnvelopePlot({ envelope, legacy, gateRelease, notePreview, onParameterChange }) {
+  const [maxNoteDuration, setMaxNoteDuration] = useState(defaultNoteDuration);
   const attack = duration(envelope.attack);
   const decay = duration(envelope.decay);
   const sustain = clamp(Number(envelope.sustain) || 0);
   const release = duration(envelope.release);
-  // A minimum display hold keeps the points distinct and the drag mapping
-  // reversible when an imported patch has zero timing values.
-  const hold = Math.max(0.02, duration(envelope.hold ?? 0.25));
-  const total = attack + decay + hold + release;
-  const attackEnd = attack;
-  const decayEnd = attackEnd + decay;
-  const holdEnd = decayEnd + hold;
-  const xAt = (index, elapsed) => index * minStageWidth + durationWidth * elapsed / total;
+  const hold = duration(envelope.hold ?? 0.25);
+  const decayOff = gateRelease !== undefined;
+  const attackEnd = decayOff ? Math.min(attack, gateRelease) : attack;
+  const attackShare = attackEnd < attack ? attackEnd / attack : 1;
+  const attackLevel = envelopeCurveProgress(attackShare, readEnvelopeCurve(envelope.attackCurve));
+  const decayEnd = attack + decay;
+  const releaseStart = gateRelease ?? decayEnd + hold;
+  const stages = [
+    {
+      name: 'attack', label: 'Envelope attack', time: attack, end: attackEnd, y: attackLevel,
+      maxTime: Math.min(maxEnvelopeTime, gateRelease ?? Infinity), editable: attackShare === 1,
+    },
+    ...(decayOff ? [] : [
+      { name: 'decay', label: 'Envelope decay and sustain', time: decay, end: decayEnd, y: sustain, maxTime: maxEnvelopeTime },
+      {
+        name: 'hold', label: 'Envelope release start', time: hold, end: releaseStart, y: sustain, maxTime: 10,
+        description: 'Left and right change the sustain hold time.',
+      },
+    ]),
+    ...(decayOff && Number.isFinite(gateRelease) && gateRelease > attackEnd
+      ? [{ name: 'gate', end: gateRelease, y: attackLevel, editable: false }]
+      : []),
+    ...(Number.isFinite(releaseStart)
+      ? [{ name: 'release', label: 'Envelope release', time: release, end: releaseStart + release, y: 0, maxTime: maxEnvelopeTime }]
+      : []),
+  ].map((stage) => {
+    const key = stage.name + 'Curve';
+    const override = readEnvelopeCurve(envelope[key]);
+    const curve = override ?? originalCurve(envelope, stage, legacy);
+    return { ...stage, key, override, curve: stage.name === 'attack' && curve !== undefined ? curve * attackShare : curve };
+  });
+  const visibleStages = stages.filter(({ end }) => end <= maxNoteDuration + Number.EPSILON * maxNoteDuration);
   const points = [
     { x: 0, y: 0 },
-    { x: xAt(1, attackEnd), y: 1 },
-    { x: xAt(2, decayEnd), y: sustain },
-    { x: xAt(3, holdEnd), y: sustain },
-    { x: 1, y: 0 },
+    ...visibleStages.map(({ end, y }) => ({ x: clamp(end / maxNoteDuration), y })),
   ];
+  visibleStages.forEach(({ curve }, index) => { points[index].curve = curve; });
+  const nextStage = stages[visibleStages.length];
+  const lastPoint = points.at(-1);
+  if (nextStage && lastPoint.x < 1) {
+    const share = (1 - lastPoint.x) / (nextStage.end / maxNoteDuration - lastPoint.x);
+    const progress = envelopeCurveProgress(share, nextStage.curve);
+    lastPoint.curve = nextStage.curve === undefined ? undefined : share * nextStage.curve;
+    points.push({ x: 1, y: lastPoint.y + (nextStage.y - lastPoint.y) * progress });
+  }
 
-  function changeTime(name, current, next) {
-    const value = roundEnvelopeTime(clamp(next, maxEnvelopeTime));
-    if (value !== roundEnvelopeTime(current)) onParameterChange('ampEnv.' + name, value);
+  function isBendable(stage, index) {
+    return stage.editable !== false && stage.name !== 'hold'
+      && points[index].x < points[index + 1].x && points[index].y !== points[index + 1].y;
   }
 
   function changePoints(next, details) {
-    // The generic graph proposes free points. Keep the controlled shape so a
-    // gesture cannot bend segments, move endpoints or detach the sustain line.
+    // Apply edits to the ADSR parameters and preserve the linked sustain points.
     details.cancel();
-    if (details.reason !== 'drag' && details.reason !== 'keyboard') return;
     const index = details.index;
-    if (index !== 1 && index !== 2 && index !== 3) return;
+    if (details.reason === 'curve') {
+      const stage = visibleStages[index];
+      if (stage && isBendable(stage, index)) {
+        const curve = Math.round((next[index].curve ?? 0) * 100) / 100;
+        if (curve !== stage.override) onParameterChange('ampEnv.' + stage.key, curve);
+      }
+      return;
+    }
+    if (details.reason !== 'drag' && details.reason !== 'keyboard') return;
+    const stage = visibleStages[index - 1];
+    if (!stage || stage.editable === false) return;
     const point = next[index];
     const current = points[index];
-    const share = clamp((point.x - index * minStageWidth) / durationWidth);
     if (point.x !== current.x) {
-      if (index === 1) changeTime('attack', attack, (decay + hold + release) * share / (1 - share));
-      if (index === 2) changeTime('decay', decay, (hold + release) * share / (1 - share) - attack);
-      if (index === 3) changeTime('release', release, holdEnd * (1 - share) / share);
+      const elapsed = stage.time + (point.x - current.x) * maxNoteDuration;
+      const visibleTime = maxNoteDuration - (stage.end - stage.time);
+      const value = clamp(roundEnvelopeTime(elapsed), Math.min(stage.maxTime, visibleTime));
+      if (value !== stage.time) onParameterChange('ampEnv.' + stage.name, value);
     }
-    if (index === 2 && point.y !== current.y) {
+    if (stage.name === 'decay' && point.y !== current.y) {
       const value = Math.round(point.y * 100) / 100;
       if (value !== Math.round(sustain * 100) / 100) onParameterChange('ampEnv.sustain', value);
     }
   }
 
   return (
-    <div className="envelope-plot-frame">
-      <Envelope.Root
-        id="envelope-plot"
-        className="envelope"
-        role="group"
-        aria-label="Amplitude envelope editor"
-        value={points}
-        minPoints={5}
-        maxPoints={5}
-        onValueChange={changePoints}
-      >
-        <Envelope.Graph className="envelope-graph">
-          <Envelope.Fill className="envelope-fill" />
-          <Envelope.Line className="envelope-line" />
-        </Envelope.Graph>
-        <EnvelopeHandle index={1} label="Envelope attack" time={attack} />
-        <EnvelopeHandle
-          index={2}
-          label="Envelope decay and sustain"
-          valueText={'Decay ' + spokenTime(decay) + ', sustain ' + percent(sustain)}
-          description="Left and right change decay. Up and down change sustain."
+    <div>
+      <div className="envelope-plot-frame">
+        <Envelope.Root
+          id="envelope-plot"
+          className="envelope"
+          role="group"
+          aria-label="Amplitude envelope editor"
+          aria-description={decayOff ? 'Decay is off. The preview uses a step without slide.' : undefined}
+          value={points}
+          minPoints={points.length}
+          maxPoints={points.length}
+          constrainPointToNeighbors={false}
+          onValueChange={changePoints}
+        >
+          <Envelope.Graph className="envelope-graph">
+            {notePreview?.peaks?.length > 0 && <Waveform wave={notePreview} axisDuration={maxNoteDuration} overlay />}
+            <Envelope.Fill className="envelope-fill" />
+            <Envelope.Line className="envelope-line" />
+          </Envelope.Graph>
+          {visibleStages.map((stage, index) => isBendable(stage, index) && (
+            <EnvelopeCurveHandle
+              key={stage.key}
+              index={index}
+              stage={stage}
+              from={points[index]}
+              to={points[index + 1]}
+              onReset={() => {
+                if (stage.override !== undefined) onParameterChange('ampEnv.' + stage.key, undefined);
+              }}
+            />
+          ))}
+          {visibleStages.map((stage, index) => {
+            if (stage.editable === false) return null;
+            const point = points[index + 1];
+            const prior = points.slice(1, index + 1).filter(({ y }) => Math.abs(y - point.y) < 0.15);
+            let offset;
+            // Give close handles distinct targets while keeping the curve at its true timestamps.
+            if (point.x > 0.8) {
+              offset = -envelopeHandleSize * prior.filter(({ x }) => x === point.x).length;
+            } else if (prior.length) {
+              const gaps = prior.map(({ x }, i) => `calc(${(prior.length - i) * envelopeHandleSize}px - ${(point.x - x) * 100}%)`);
+              offset = `max(0px, ${gaps.join(', ')})`;
+            }
+            const editsSustain = stage.name === 'decay';
+            return (
+              <EnvelopeHandle
+                key={stage.name}
+                index={index + 1}
+                label={stage.label}
+                time={editsSustain ? undefined : stage.time}
+                maxTime={stage.maxTime}
+                valueText={editsSustain ? 'Decay ' + spokenTime(decay) + ', sustain ' + percent(sustain) : undefined}
+                description={editsSustain ? 'Left and right change decay. Up and down change sustain.' : stage.description}
+                offset={offset}
+                point={point}
+                elapsed={stage.end}
+              />
+            );
+          })}
+        </Envelope.Root>
+      </div>
+      <div className="envelope-time-axis">
+        <span>0 s</span>
+        <span>{seconds(maxNoteDuration / 2)}</span>
+        <Select
+          aria-label="Maximum displayed note duration"
+          className="envelope-duration"
+          value={maxNoteDuration}
+          options={noteDurations}
+          onValueChange={(value) => setMaxNoteDuration(Number(value))}
         />
-        <EnvelopeHandle index={3} label="Envelope release start" time={release} />
-      </Envelope.Root>
+      </div>
     </div>
   );
 }
 
-function Module({ id, title, parameters, voice, wavetable, wavetables, onParameterChange }) {
+function Module({ id, title, parameters, voice, bpm, notePreview, wavetable, wavetables, onParameterChange }) {
+  const decayOff = id === 'envelope' && isDecayOff(voice);
+  const gateRelease = decayOff ? (voice.gateLength < 1 ? voice.gateLength * 15 / bpm : Infinity) : undefined;
   const renderParameter = (parameter) => (
     <SynthParameter
       key={parameter.path}
-      parameter={parameter}
+      parameter={decayOff && parameter.path === 'ampEnv.decay' ? { ...parameter, display: () => 'Off' } : parameter}
       voice={voice}
       wavetable={wavetable}
       wavetables={wavetables}
@@ -295,7 +455,15 @@ function Module({ id, title, parameters, voice, wavetable, wavetables, onParamet
     <section className={'module module-' + id}>
       <h2>{title}</h2>
       <div className="module-body">
-        {id === 'envelope' && <EnvelopePlot envelope={voice.ampEnv} onParameterChange={onParameterChange} />}
+        {id === 'envelope' && (
+          <EnvelopePlot
+            envelope={voice.ampEnv}
+            legacy={Boolean(voice.filter.legacy)}
+            gateRelease={gateRelease}
+            notePreview={notePreview}
+            onParameterChange={onParameterChange}
+          />
+        )}
         <div className="module-knobs">
           {parameters.filter((parameter) => !parameter.options && !parameter.checkbox).map(renderParameter)}
         </div>
@@ -310,7 +478,7 @@ function Module({ id, title, parameters, voice, wavetable, wavetables, onParamet
   );
 }
 
-export default function SynthRack({ voices, trackIndex, wavetable, wavetables, onParameterChange }) {
+export default function SynthRack({ voices, trackIndex, bpm, notePreview, wavetable, wavetables, onParameterChange, onEffectsChange }) {
   const voice = voices[trackIndex];
 
   return (
@@ -323,12 +491,15 @@ export default function SynthRack({ voices, trackIndex, wavetable, wavetables, o
             title={title}
             parameters={parameters}
             voice={voice}
+            bpm={bpm}
+            notePreview={id === 'envelope' ? notePreview : undefined}
             wavetable={wavetable}
             wavetables={wavetables}
             onParameterChange={onParameterChange}
           />
         ))}
       </div>
+      <TrackEffects key={trackIndex} effects={voice.effects} onEffectsChange={onEffectsChange} Parameter={KnobParameter} />
     </section>
   );
 }

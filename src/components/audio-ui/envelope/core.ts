@@ -66,6 +66,8 @@ const DEFAULT_VALUE: Breakpoint[] = [
 export interface EnvelopePrimitiveOptions {
   /** Uncontrolled starting points. Defaults to an ADSR-like shape. */
   defaultValue?: Breakpoint[];
+  /** Allow a controlled editor to interpret point movement beyond neighboring points. */
+  constrainPointToNeighbors?: boolean;
   disabled?: boolean;
   /** How point coordinates are written, e.g. `{ maximumFractionDigits: 2 }`. */
   format?: Intl.NumberFormatOptions;
@@ -87,6 +89,7 @@ export interface EnvelopePrimitiveOptions {
 export interface EnvelopeState {
   /** The point whose removal was just refused, for a short feedback signal. */
   blockedIndex: number | null;
+  constrainPointToNeighbors: boolean;
   disabled: boolean;
   /** Where a drag has taken the points, held until release so a controlled value that lags cannot pull them back. */
   draft: Breakpoint[] | null;
@@ -392,6 +395,7 @@ interface Gesture {
 
 /** The state an options object asks for, with the defaults of the envelope. */
 const stateOf = (options: EnvelopePrimitiveOptions) => ({
+  constrainPointToNeighbors: options.constrainPointToNeighbors ?? true,
   disabled: options.disabled ?? false,
   format: options.format,
   locale: options.locale,
@@ -442,11 +446,14 @@ export const envelope: EnvelopePrimitive = definePrimitive({
       return false;
     };
 
-    /** The points with one moved, clamped between its neighbors, or null. */
+    /** The points with one moved within the graph and, by default, its neighbors. */
     const moved = (index: number, target: { x: number; y: number }) => {
-      const base = displayed(state());
-      const clamped = clampToNeighbors(base, index, target);
-      if (!clamped) {
+      const current = state();
+      const base = displayed(current);
+      const clamped = current.constrainPointToNeighbors
+        ? clampToNeighbors(base, index, target)
+        : { x: clamp(target.x, 0, 1), y: clamp(target.y, 0, 1) };
+      if (!base[index] || !clamped) {
         return null;
       }
       const next = [...base];
@@ -701,7 +708,12 @@ export const envelope: EnvelopePrimitive = definePrimitive({
           return;
         }
         const box = measuredBox(graph);
-        box.get();
+        const start = pointOf(event, box.get());
+        const origin = displayed(state())[index];
+        if (!start || !origin) {
+          box.stop();
+          return;
+        }
         const gesture = begin(index, "point");
         gestures.start(handle, event, gesture, {
           onEnd: (end) => {
@@ -713,7 +725,10 @@ export const envelope: EnvelopePrimitive = definePrimitive({
             if (!pointer) {
               return;
             }
-            let target = pointer;
+            let target = {
+              x: origin.x + (pointer.x - start.x),
+              y: origin.y + (pointer.y - start.y),
+            };
             if (move.shiftKey) {
               gesture.fine ??= {
                 point: displayed(state())[index] ?? pointer,
@@ -727,7 +742,7 @@ export const envelope: EnvelopePrimitive = definePrimitive({
             } else {
               gesture.fine = null;
               if (!(move.metaKey || move.ctrlKey)) {
-                target = snapPoint(pointer, state().snap);
+                target = snapPoint(target, state().snap);
               }
             }
             const next = moved(index, target);
@@ -754,7 +769,12 @@ export const envelope: EnvelopePrimitive = definePrimitive({
           return;
         }
         const box = measuredBox(graph);
-        box.get();
+        const start = pointOf(event, box.get());
+        if (!start) {
+          box.stop();
+          return;
+        }
+        const startLevel = levelAt(from, to, 0.5);
         const gesture = begin(index, "segment");
         gestures.start(handle, event, gesture, {
           onEnd: (end) => {
@@ -765,14 +785,14 @@ export const envelope: EnvelopePrimitive = definePrimitive({
             const now = displayed(state());
             const left = now[index];
             const right = now[index + 1];
-            const rect = box.get();
-            if (!(left && right) || rect.height <= 0) {
+            const pointer = pointOf(move, box.get());
+            if (!(left && right && pointer)) {
               return;
             }
             const curve = curveForMidpoint(
               left,
               right,
-              1 - (move.clientY - rect.top) / rect.height
+              startLevel + pointer.y - start.y
             );
             const next = curve === null ? null : bent(index, curve);
             if (next && propose(next, "curve", move, index)) {
@@ -801,6 +821,7 @@ export const envelope: EnvelopePrimitive = definePrimitive({
   controlled: ["value"],
   name: "envelope",
   options: {
+    constrainPointToNeighbors: "boolean",
     defaultValue: "value",
     disabled: "boolean",
     format: "value",

@@ -1,5 +1,12 @@
 import { clamp } from "@ui-sdk/core/number";
+import {
+  ENVELOPE_CURVE_EPSILON as CURVE_EPSILON,
+  ENVELOPE_CURVE_RATE as CURVE_RATE,
+  envelopeCurveProgress as segmentShape,
+} from "../../../../envelope-curve.mjs";
 import { adaptiveSamples } from "../primitive";
+
+export { CURVE_EPSILON, segmentShape };
 
 /**
  * The geometry of a breakpoint envelope, with nothing to draw: its points and
@@ -23,32 +30,16 @@ export interface Breakpoint {
 /** A grid step in normalized units: one for both axes, or one for each (0 leaves that axis free). */
 export type EnvelopeSnap = number | { x: number; y: number };
 
-/** How far a segment can bend: the rate of its exponential at the ends of -1 to 1. */
-const CURVE_RATE = 11;
 /** Straight lines between samples of a bent segment: where its drawing starts, before it adds vertices where the bend is tight. */
 const CURVE_SAMPLES = 24;
 /** How far a bent segment's drawing may stray from it, as a share of the graph: a tenth of a pixel on a graph 200 px high. */
 const CURVE_TOLERANCE = 0.0005;
-/** A curve this close to flat is taken as straight, and dropped. */
-export const CURVE_EPSILON = 0.005;
 /** Shift with the arrows moves this many steps at once. */
 const LARGE_STEP_MULTIPLIER = 10;
 /** Keyboard step for a segment's curve, as a multiple of `step`. */
 const CURVE_STEP_MULTIPLIER = 5;
 /** How far from a curve, as a share of the graph's height, a press still counts as on it. */
 const CURVE_HIT_TOLERANCE = 0.12;
-/**
- * Where along a bent segment a share `t` of its length lands, as a share of
- * its rise: the exponential of an analog envelope stage.
- */
-export function segmentShape(t: number, curve: number | undefined) {
-  if (!curve) {
-    return t;
-  }
-  const rate = curve * CURVE_RATE;
-  return Math.expm1(rate * t) / Math.expm1(rate);
-}
-
 /** Where a bent segment is at a share `t` of its length, as a level. */
 export const levelAt = (from: Breakpoint, to: Breakpoint, t: number) =>
   from.y + (to.y - from.y) * segmentShape(t, from.curve);

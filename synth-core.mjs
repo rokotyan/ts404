@@ -1,10 +1,14 @@
+import { EnvelopeRamp, readEnvelopeCurve } from './envelope-curve.mjs';
 import { LegacyDelay, LegacyVoice } from './legacy-voice.mjs';
+import { normalizeTrackEffects, TrackEffectChain } from './track-effects.mjs';
 
 const MAX_VOICES = 8;
 const MAX_STEPS = 8192;
+const QUARTERS_PER_STEP = 4;
 const MAX_DELAY_SECONDS = 4;
 const LEGACY_SAMPLE_RATE = 44100;
 const PCM16_SCALE = 32768;
+const NATIVE_TRACK_SCALE = PCM16_SCALE / 4;
 const TAU = 2 * Math.PI;
 const MIN_CUTOFF = 40 * 1.05 ** 15;
 const LOG_CUTOFF_RANGE = 64 * Math.log(1.05);
@@ -98,13 +102,16 @@ function normalizeEnvelope(source, fallback, sampleRate) {
   const rateRatio = LEGACY_SAMPLE_RATE / sampleRate;
   return {
     attack: Math.max(1, number(source.attack, fallback.attack, 0, 12) * sampleRate),
+    attackCurve: readEnvelopeCurve(source.attackCurve),
     attackIncrement: Number.isFinite(source.attackIncrement) ? source.attackIncrement * rateRatio : null,
     decay: Math.max(1, number(source.decay, fallback.decay, 0, 12) * sampleRate),
+    decayCurve: readEnvelopeCurve(source.decayCurve),
     decayMultiplier: Number.isFinite(source.decayMultiplier)
       ? clamp(source.decayMultiplier, 0, 1) ** rateRatio : null,
     sustain: number(source.sustain, fallback.sustain, 0, 1),
     hold: Number.isFinite(source.hold) ? Math.max(0, source.hold * sampleRate) : Infinity,
     release: Math.max(1, number(source.release, fallback.release, 0, 12) * sampleRate),
+    releaseCurve: readEnvelopeCurve(source.releaseCurve),
     releaseMultiplier: Number.isFinite(source.releaseMultiplier)
       ? clamp(source.releaseMultiplier, 0, 0.999999) ** rateRatio : null,
   };
@@ -157,6 +164,7 @@ function normalizeVoice(source, sampleRate, bpm, tables) {
 
   return {
     steps: steps.length <= MAX_STEPS ? steps : steps.slice(0, MAX_STEPS),
+    effects: normalizeTrackEffects(source.effects),
     volume,
     muted: Boolean(source.muted),
     leftPan: Math.cos((pan + 1) * Math.PI / 4),
@@ -229,6 +237,7 @@ function normalizeProject(project, sampleRate) {
     master: number(project?.master ?? project?.masterVolume, 0.8, 0, 1),
     voices,
     hasLegacyVoices: voices.some((voice) => voice.legacySettings),
+    hasSubsteps: voices.some((voice) => voice.steps.some(substepsOf)),
     modernVoiceCount: voices.filter((voice) => !voice.legacySettings).length,
     steps: Math.max(1, ...voices.map(voice => voice.steps.length)),
   };
@@ -240,40 +249,63 @@ function stepLength(project, sampleRate) {
     : sampleRate * 60 / (project.bpm * 4);
 }
 
+function substepsOf(step) {
+  return Array.isArray(step?.substeps) && step.substeps.length === QUARTERS_PER_STEP
+    ? step.substeps : undefined;
+}
+
+function beginVoiceEvent(voice, position, quarter, frames, substeps) {
+  const { steps } = voice.config;
+  const index = position % steps.length;
+  const previousStep = steps[(index + steps.length - 1) % steps.length];
+  const nextStep = steps[(index + 1) % steps.length];
+  const step = substeps ? substeps[quarter] : steps[index];
+  const previous = substeps && quarter > 0
+    ? substeps[quarter - 1] : substepsOf(previousStep)?.[QUARTERS_PER_STEP - 1] ?? previousStep;
+  const next = substeps && quarter < QUARTERS_PER_STEP - 1
+    ? substeps[quarter + 1] : substepsOf(nextStep)?.[0] ?? nextStep;
+  voice.beginEvent(step, previous, next, frames);
+}
+
 class Envelope {
   value = 0;
   stage = 'idle';
   delta = 0;
   sustain = 0;
   hold = Infinity;
+  ramp = new EnvelopeRamp();
 
   trigger(config) {
     this.stage = 'attack';
     this.delta = (1 - this.value) / config.attack;
+    this.ramp.start(this.value, 1, config.attack, config.attackCurve);
   }
 
   release(config) {
     if (this.stage !== 'idle' && this.stage !== 'release') {
       this.stage = 'release';
       this.delta = this.value / config.release;
+      this.ramp.start(this.value, 0, config.release, config.releaseCurve);
     }
   }
 
   tick(config) {
+    const shaped = this.ramp.remaining > 0;
     switch (this.stage) {
       case 'attack':
-        this.value += this.delta;
-        if (this.value >= 1 - 1e-12) {
+        this.value = shaped ? this.ramp.tick() : this.value + this.delta;
+        if (shaped ? this.ramp.remaining === 0 : this.value >= 1 - 1e-12) {
           this.value = 1;
           this.stage = 'decay';
           this.sustain = config.sustain;
           this.delta = (1 - this.sustain) / config.decay;
+          this.ramp.start(this.value, this.sustain, config.decay, config.decayCurve);
         }
         break;
       case 'decay':
-        this.value = config.decayMultiplier === null
+        this.value = shaped ? this.ramp.tick() : config.decayMultiplier === null
           ? this.value - this.delta : this.value * config.decayMultiplier;
-        if (this.value <= this.sustain + 1e-8) {
+        if (shaped ? this.ramp.remaining === 0 : this.value <= this.sustain + 1e-8) {
           this.value = this.sustain;
           this.stage = 'sustain';
           this.hold = config.hold;
@@ -284,9 +316,9 @@ class Envelope {
         if (--this.hold <= 0) this.release(config);
         break;
       case 'release':
-        this.value = config.releaseMultiplier === null
+        this.value = shaped ? this.ramp.tick() : config.releaseMultiplier === null
           ? this.value - this.delta : this.value * config.releaseMultiplier;
-        if (this.value <= 1e-5) {
+        if (shaped ? this.ramp.remaining === 0 : this.value <= 1e-5) {
           this.value = 0;
           this.stage = 'idle';
         }
@@ -419,10 +451,13 @@ class Voice {
   }
 
   beginStep(position, frames) {
+    const { steps } = this.config;
+    const index = position % steps.length;
+    this.beginEvent(steps[index], undefined, steps[(index + 1) % steps.length], frames);
+  }
+
+  beginEvent(step, _previous, next, frames) {
     const config = this.config;
-    const index = position % config.steps.length;
-    const step = config.steps[index];
-    const next = config.steps[(index + 1) % config.steps.length];
     const continues = this.slideToGate;
     this.slideToGate = Boolean(step?.gate && step.glide && next?.gate);
     this.gateCountdown = 0;
@@ -572,9 +607,12 @@ class Voice {
 
 export class SynthEngine {
   step = -1;
+  quarter = -1;
   cycle = 0;
   playing = false;
   samplesToStep = 0;
+  activeSubsteps = [];
+  hasActiveSubsteps = false;
 
   constructor(sampleRate, project = createProject()) {
     if (!Number.isFinite(sampleRate) || sampleRate < 8000 || sampleRate > 384000) {
@@ -601,6 +639,13 @@ export class SynthEngine {
       existing.setConfig(config);
       return existing;
     });
+    this.trackEffects = normalized.voices.map((config, index) => {
+      if (!config.effects.length) return null;
+      const existing = reset ? null : this.trackEffects?.[index];
+      if (!existing) return new TrackEffectChain(this.sampleRate, config.effects);
+      existing.setEffects(config.effects);
+      return existing;
+    });
 
     const delays = new Map();
     for (const voice of this.voices) {
@@ -618,6 +663,7 @@ export class SynthEngine {
     if (reset) {
       this.samplesToStep = 0;
       this.step = -1;
+      this.quarter = -1;
       this.cycle = 0;
     } else if (previousStepLength && this.samplesToStep > 0) {
       this.samplesToStep *= this.samplesPerStep / previousStepLength;
@@ -627,8 +673,10 @@ export class SynthEngine {
   start() {
     if (this.playing) return;
     for (const voice of this.voices) voice.reset();
+    for (const chain of this.trackEffects) chain?.reset();
     for (const delay of this.legacyDelays.values()) delay.reset();
     this.step = -1;
+    this.quarter = -1;
     this.cycle = 0;
     this.samplesToStep = 0;
     this.playing = true;
@@ -637,9 +685,51 @@ export class SynthEngine {
   stop() {
     this.playing = false;
     this.step = -1;
+    this.quarter = -1;
     this.cycle = 0;
     this.samplesToStep = 0;
     for (const voice of this.voices) voice.release();
+  }
+
+  quarterEnd() {
+    return this.samplesPerStep * ((QUARTERS_PER_STEP - 1 - this.quarter) / QUARTERS_PER_STEP);
+  }
+
+  beginBaseStep() {
+    this.quarter = 0;
+    this.hasActiveSubsteps = false;
+    this.activeSubsteps.length = 0;
+    if (!this.project.hasSubsteps) {
+      for (const voice of this.voices) voice.beginStep(this.step, this.samplesPerStep);
+      return;
+    }
+
+    // Subtract the next boundary from the remaining base frames, including fractional carry.
+    const frames = Math.ceil(this.samplesToStep - this.quarterEnd());
+    for (let index = 0; index < this.voices.length; index++) {
+      const voice = this.voices[index];
+      const { steps } = voice.config;
+      const substeps = substepsOf(steps[this.step % steps.length]);
+      if (substeps) {
+        this.activeSubsteps[index] = substeps;
+        this.hasActiveSubsteps = true;
+      }
+      beginVoiceEvent(voice, this.step, this.quarter, substeps ? frames : this.samplesPerStep, substeps);
+    }
+  }
+
+  beginNextQuarter() {
+    this.quarter++;
+    const frames = Math.ceil(this.samplesToStep - this.quarterEnd());
+    for (let index = 0; index < this.activeSubsteps.length && index < this.voices.length; index++) {
+      if (!this.activeSubsteps[index]) continue;
+      const voice = this.voices[index];
+      const { steps } = voice.config;
+      // Read live notes at the boundary. Adding or removing a split takes effect on the next step visit.
+      const substeps = substepsOf(steps[this.step % steps.length]) ?? this.activeSubsteps[index];
+      this.activeSubsteps[index] = substeps;
+      beginVoiceEvent(voice, this.step, this.quarter, frames, substeps);
+    }
   }
 
   render(left, right) {
@@ -654,7 +744,10 @@ export class SynthEngine {
             this.step = 0;
             this.cycle++;
           }
-          for (const voice of this.voices) voice.beginStep(this.step, this.samplesPerStep);
+          this.beginBaseStep();
+        } else if (this.hasActiveSubsteps && this.quarter < QUARTERS_PER_STEP - 1
+            && this.samplesToStep <= this.quarterEnd()) {
+          this.beginNextQuarter();
         }
         this.samplesToStep--;
       }
@@ -663,14 +756,27 @@ export class SynthEngine {
       let rightSample = 0;
       let nativeLeft = 0;
       let nativeRight = 0;
-      for (const voice of this.voices) {
+      for (let index = 0; index < this.voices.length; index++) {
+        const voice = this.voices[index];
         voice.tick();
-        if (voice.config.legacySettings) {
-          nativeLeft += voice.left;
-          nativeRight += voice.right;
+        const legacy = voice.config.legacySettings;
+        const chain = this.trackEffects[index];
+        let trackLeft = voice.left;
+        let trackRight = voice.right;
+        if (chain?.active) {
+          // Legacy voices reach the mixer as integers. Keep that path exact for bypassed inserts.
+          const scale = legacy ? NATIVE_TRACK_SCALE : 1;
+          const muted = voice.config.muted;
+          chain.process(muted ? 0 : trackLeft / scale, muted ? 0 : trackRight / scale);
+          trackLeft = muted ? 0 : legacy ? Math.round(chain.left * scale) : chain.left;
+          trackRight = muted ? 0 : legacy ? Math.round(chain.right * scale) : chain.right;
+        }
+        if (legacy) {
+          nativeLeft += trackLeft;
+          nativeRight += trackRight;
         } else {
-          leftSample += voice.left;
-          rightSample += voice.right;
+          leftSample += trackLeft;
+          rightSample += trackRight;
         }
       }
       for (const delay of this.legacyDelays.values()) {
@@ -698,6 +804,20 @@ class PlaybackEngine {
 
   get step() {
     return this.engine.step < 0 ? -1 : this.segments[this.segment].offset + this.engine.step;
+  }
+
+  get quarter() {
+    return this.engine.quarter;
+  }
+
+  get secondsPerStep() {
+    return this.engine.samplesPerStep / this.engine.sampleRate;
+  }
+
+  get secondsInStep() {
+    if (this.engine.step < 0) return 0;
+    const {samplesPerStep, samplesToStep, sampleRate} = this.engine;
+    return clamp(samplesPerStep - samplesToStep, 0, samplesPerStep) / sampleRate;
   }
 
   get cycle() {

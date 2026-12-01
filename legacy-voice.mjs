@@ -1,3 +1,4 @@
+import { EnvelopeRamp } from './envelope-curve.mjs';
 import { LegacyFilter } from './legacy-filter.mjs';
 
 const NATIVE_RATE = 44_100;
@@ -136,6 +137,7 @@ export class LegacyVoice {
     this.modulator = 0;
     this.lfoPhase = 0;
     this.envelope = 0;
+    this.envelopeRamp = new EnvelopeRamp();
     this.stage = 'release';
     this.stepFrame = 0;
     this.stepFrames = 1;
@@ -150,17 +152,22 @@ export class LegacyVoice {
   }
 
   beginStep(position, frames) {
-    const { steps, gateLength } = this.config;
+    const { steps } = this.config;
     const index = position % steps.length;
     const step = steps[index];
     const previous = steps[(index + steps.length - 1) % steps.length];
     const next = steps[(index + 1) % steps.length];
-    if (!this.started) {
+    this.beginEvent(step, previous, next, frames);
+  }
+
+  beginEvent(step, previous, next, frames) {
+    const { gateLength } = this.config;
+    const first = !this.started;
+    if (first) {
       this.started = true;
       this.envelope = 1;
-      this.stage = 'attack';
     }
-    if (step?.gate && !previous?.glide) this.stage = 'attack';
+    if (first || (step?.gate && !previous?.glide)) this.beginEnvelopeStage('attack', ENVELOPE_PEAK);
     this.note = Number.isFinite(step?.note) ? clamp(step.note, 0, 127) : 45;
     const nextNote = step?.glideTo ?? next?.note;
     this.nextNote = Number.isFinite(nextNote) ? clamp(nextNote, 0, 127) : this.note;
@@ -172,22 +179,37 @@ export class LegacyVoice {
 
   release() {
     this.gateFrames = Infinity;
-    this.stage = 'release';
+    this.beginRelease();
+  }
+
+  beginEnvelopeStage(stage, target) {
+    const { ampEnv } = this.config;
+    this.stage = stage;
+    this.envelopeRamp.start(this.envelope, target, ampEnv[stage], ampEnv[stage + 'Curve']);
+  }
+
+  beginRelease() {
+    if (this.stage !== 'release') this.beginEnvelopeStage('release', 0);
   }
 
   updateEnvelope() {
+    const ramp = this.envelopeRamp;
     if (this.stage === 'attack') {
-      this.envelope = Math.min(ENVELOPE_PEAK, this.envelope + this.attackIncrement);
-      if (this.envelope === ENVELOPE_PEAK) this.stage = 'decay';
+      this.envelope = ramp.remaining
+        ? Math.trunc(ramp.tick()) : Math.min(ENVELOPE_PEAK, this.envelope + this.attackIncrement);
+      if (!ramp.remaining && this.envelope === ENVELOPE_PEAK) this.beginEnvelopeStage('decay', this.sustain);
     } else if (this.stage === 'decay') {
-      this.envelope = Math.trunc(this.envelope * this.decayMultiplier);
-      if (this.decayMultiplier < 1 && this.envelope <= this.sustain) {
+      const shaped = ramp.remaining > 0;
+      this.envelope = Math.trunc(shaped ? ramp.tick() : this.envelope * this.decayMultiplier);
+      if (shaped ? ramp.remaining === 0 : this.decayMultiplier < 1 && this.envelope <= this.sustain) {
         this.stage = 'sustain';
         this.sustainFrame = 0;
       }
     } else {
-      if (this.stage === 'sustain' && ++this.sustainFrame > this.config.ampEnv.hold) this.stage = 'release';
-      if (this.stage === 'release') this.envelope = Math.trunc(this.envelope * this.releaseMultiplier);
+      if (this.stage === 'sustain' && ++this.sustainFrame > this.config.ampEnv.hold) this.beginRelease();
+      if (this.stage === 'release') {
+        this.envelope = Math.trunc(ramp.remaining ? ramp.tick() : this.envelope * this.releaseMultiplier);
+      }
     }
   }
 
@@ -239,7 +261,7 @@ export class LegacyVoice {
     // The native mixer scales the sample with the current Q21 envelope before updating it.
     let output = clamp(Math.imul(Math.trunc(filtered * 8192), this.envelope >> 8) >> 14, -32768, 32767);
 
-    if (this.stepFrame++ > this.gateFrames) this.stage = 'release';
+    if (this.stepFrame++ > this.gateFrames) this.beginRelease();
     this.updateEnvelope();
 
     if (this.distortion) {

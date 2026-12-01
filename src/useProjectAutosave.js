@@ -1,5 +1,5 @@
 import { useCallback, useLayoutEffect, useRef } from 'react';
-import { openProject, patchForPattern } from './project.mjs';
+import { decodeProject, patchForPattern, serializeProject } from './project.mjs';
 
 const storageKey = 'ts404-project-autosave';
 const saveDelay = 350;
@@ -13,9 +13,10 @@ export function restoreProjectAutosave() {
     const json = window.localStorage.getItem(storageKey);
     if (!json) return null;
 
-    const restored = openProject('Autosave.ts404.json', new TextEncoder().encode(json));
+    const data = JSON.parse(json);
+    const restored = decodeProject(data);
     const session = restored.playlist.length ? restored : { ...restored, playlist: [0] };
-    const view = JSON.parse(json).autosave;
+    const view = data.autosave;
     const slotIndex = clampIndex(view?.slotIndex, session.playlist.length);
     const { voices } = patchForPattern(session, session.playlist[slotIndex]);
     const trackIndex = clampIndex(view?.trackIndex, voices.length);
@@ -36,10 +37,7 @@ export function useProjectAutosave({ session, slotIndex, trackIndex }, onError) 
 
     const { session: project, slotIndex: slot, trackIndex: track } = snapshot;
     try {
-      window.localStorage.setItem(storageKey, JSON.stringify({
-        ...project,
-        autosave: { slotIndex: slot, trackIndex: track },
-      }));
+      window.localStorage.setItem(storageKey, serializeProject(project, { slotIndex: slot, trackIndex: track }));
       saved.current = snapshot;
       notified.current = false;
     } catch {

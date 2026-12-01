@@ -4,16 +4,27 @@ import Transport from './Transport.jsx';
 import StepSequencer from './StepSequencer.jsx';
 import PatternSequence from './PatternSequence.jsx';
 import PatternSources from './PatternSources.jsx';
+import WavePreview from './WavePreview.jsx';
+import { trackEffectsTail } from '../track-effects.mjs';
 import {
   addImportedPatterns, addPattern, addVoice, bpmForPattern, changePatternTempo, createSession,
   duplicatePatternSlot, engineProject, maxPatterns, maxSongEntries, maxTracks, movePatternSlot,
-  openProject, patchForPattern, removePatternSlot, replacePattern, setPatternVoices, setVoiceParameter, stepCount,
+  openProject, patchForPattern, projectExtension, removePatternSlot, replacePattern, serializeProject,
+  setPatternVoices, setVoiceParameter, stepCount, toggleStepSubdivision,
 } from './project.mjs';
 import { useAudioTransport } from './useAudioTransport.js';
 import { restoreProjectAutosave, useProjectAutosave } from './useProjectAutosave.js';
+import { useWavePreviews } from './useWavePreviews.js';
 
 const Rack = memo(SynthRack);
 const intervals = [0, 3, 5, 7, 10, 12, 15, 19, 24];
+
+function canTransposeNotes(steps, semitones) {
+  return steps.every((step) => (step.substeps ?? [step]).every(({ note }) => {
+    const shifted = note + semitones;
+    return shifted >= 0 && shifted <= 127;
+  }));
+}
 
 function createEditor() {
   const restored = restoreProjectAutosave();
@@ -47,7 +58,8 @@ async function renderExport(project) {
   const worker = new Worker(new URL('../wav-worker.mjs', import.meta.url), { type: 'module' });
   try {
     const last = project.segments?.at(-1) ?? project;
-    const tail = last.voices.some((voice) => voice.delay.mix > 0.03) ? 2 : 0.4;
+    const originalTail = last.voices.some((voice) => voice.delay.mix > 0.03) ? 2 : 0.4;
+    const tail = Math.max(originalTail, ...last.voices.map((voice) => trackEffectsTail(voice.effects)));
     return await new Promise((resolve, reject) => {
       worker.onmessage = ({ data }) => data.error ? reject(new Error(data.error)) : resolve(data.buffer);
       worker.onerror = () => reject(new Error('The WAV renderer could not start.'));
@@ -65,6 +77,7 @@ export default function App() {
   const [status, setStatus] = useState({ message: '', error: false });
   const [exporting, setExporting] = useState(false);
   const [playbackMode, setPlaybackMode] = useState('sequence');
+  const [waveMode, setWaveMode] = useState('note');
   const inputRef = useRef(null);
   const importVersion = useRef(0);
   const patternImports = useRef(new Map());
@@ -73,6 +86,7 @@ export default function App() {
   const patternIndex = playlist[slotIndex];
   const sequenceProject = useMemo(() => engineProject(session, session.playlist), [session]);
   const selectedProject = useMemo(() => engineProject(session, [patternIndex]), [session, patternIndex]);
+  const { notePreview, patternPreview } = useWavePreviews(selectedProject, patternIndex, trackIndex, waveMode === 'pattern');
   const sequenceRevision = revision + ':sequence';
   const patternRevision = revision + ':pattern:' + patternIndex;
   const previewing = playbackMode === 'pattern';
@@ -211,7 +225,7 @@ export default function App() {
   }
 
   function saveProject() {
-    download(JSON.stringify(session, null, 2), 'application/json', '.ts404.json', session.title);
+    download(serializeProject(session), 'application/json', projectExtension, session.title);
     setStatus({ message: 'Project saved.', error: false });
   }
 
@@ -280,6 +294,10 @@ export default function App() {
     updateVoice((voice) => setVoiceParameter(voice, path, value));
   }, [updateVoice]);
 
+  const changeEffects = useCallback((effects) => {
+    updateVoice((voice) => ({ ...voice, effects }));
+  }, [updateVoice]);
+
   const chooseSlot = useCallback((index) => {
     setEditor((current) => selectSlot(current, index));
   }, []);
@@ -330,8 +348,20 @@ export default function App() {
     });
   }, []);
 
-  const editStep = useCallback((index, key, value) => {
-    updateSteps((track) => track.map((step, position) => position === index ? { ...step, [key]: value } : step));
+  const editStep = useCallback((index, key, value, quarter = null) => {
+    updateSteps((track) => track.map((step, position) => {
+      if (position !== index) return step;
+      if (quarter === null) return { ...step, [key]: value };
+      if (!step.substeps) return step;
+      return {
+        ...step,
+        substeps: step.substeps.map((part, at) => at === quarter ? { ...part, [key]: value } : part),
+      };
+    }));
+  }, [updateSteps]);
+
+  const toggleStepSplit = useCallback((index) => {
+    updateSteps((track) => track.map((step, position) => position === index ? toggleStepSubdivision(step) : step));
   }, [updateSteps]);
 
   function shiftSteps(direction) {
@@ -340,12 +370,26 @@ export default function App() {
       : [track.at(-1), ...track.slice(0, -1)]);
   }
 
-  function randomizeSteps() {
-    const next = steps.map((step, index) => {
-      const note = 36 + intervals[Math.floor(Math.random() * intervals.length)];
-      const gate = index === 0 || Math.random() < 0.72;
-      return { ...step, note, gate, glide: gate && Math.random() < 0.17 };
+  function transposeNotes(semitones) {
+    updateSteps((track) => {
+      if (!canTransposeNotes(track, semitones)) return track;
+      const transpose = (step) => ({ ...step, note: step.note + semitones });
+      return track.map((step) => step.substeps
+        ? { ...step, substeps: step.substeps.map(transpose) }
+        : transpose(step));
     });
+  }
+
+  function randomizeSteps() {
+    function randomize(step, first) {
+      const note = 36 + intervals[Math.floor(Math.random() * intervals.length)];
+      const gate = first || Math.random() < 0.72;
+      return { ...step, note, gate, glide: gate && Math.random() < 0.17 };
+    }
+    const next = steps.map((step, index) => step.substeps ? {
+      ...step,
+      substeps: step.substeps.map((part, quarter) => randomize(part, index === 0 && quarter === 0)),
+    } : randomize(step, index === 0));
     updateSteps(() => next);
   }
 
@@ -355,7 +399,7 @@ export default function App() {
         <h1 className="brand">TS<span>404</span></h1>
         <div className="file-actions">
           <button id="open" type="button" aria-label="Open pattern or project" onClick={() => inputRef.current.click()}>Open</button>
-          <input id="file" ref={inputRef} type="file" accept=".pat,.json" hidden onChange={chooseFile} />
+          <input id="file" ref={inputRef} type="file" accept={projectExtension + ',.pat,.json'} hidden onChange={chooseFile} />
           <PatternSources patternIndex={patternIndex} onLoadPattern={loadPattern} onError={reportError} />
           <button id="save" type="button" aria-label="Save project" onClick={saveProject}>Save</button>
           <button id="export" type="button" disabled={exporting} onClick={exportWav}>Export WAV</button>
@@ -409,6 +453,7 @@ export default function App() {
         title={editedPattern.name ?? (patternIndex === 0 ? session.title : '')}
         steps={steps}
         activeStep={activeStep}
+        activeQuarter={audio.quarter}
         voices={voices}
         trackIndex={trackIndex}
         canAddTrack={voices.length < maxTracks}
@@ -416,16 +461,34 @@ export default function App() {
         onAddTrack={newTrack}
         onToggleMute={toggleMute}
         onStepChange={editStep}
+        onToggleSplit={toggleStepSplit}
         onShift={shiftSteps}
+        canTransposeDown={canTransposeNotes(steps, -1)}
+        canTransposeUp={canTransposeNotes(steps, 1)}
+        onTranspose={transposeNotes}
         onRandomize={randomizeSteps}
       />
 
       <Rack
         voices={voices}
         trackIndex={trackIndex}
+        bpm={selectedProject.bpm}
+        notePreview={notePreview}
         wavetable={wavetable}
         wavetables={wavetables}
         onParameterChange={editParameter}
+        onEffectsChange={changeEffects}
+      />
+      <WavePreview
+        mode={waveMode}
+        onModeChange={setWaveMode}
+        output={waveMode === 'note' ? notePreview : patternPreview}
+        trackIndex={trackIndex}
+        patternIndex={patternIndex}
+        playlist={playlist}
+        previewing={previewing}
+        playing={playing}
+        readClock={audio.readClock}
       />
 
       <footer className="instrument-footer">

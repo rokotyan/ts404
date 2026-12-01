@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import workletUrl from '../synth-worklet.mjs?worker&url';
 
 const analyserSize = 1024;
+const stoppedPlayhead = { position: -1, quarter: -1 };
 
 function closeConnection(connection) {
   if (!connection) return;
@@ -24,7 +25,7 @@ export function useAudioTransport(project, resetRevision, onError) {
   const running = useRef(false);
   const [playing, setPlaying] = useState(false);
   const [starting, setStarting] = useState(false);
-  const [position, setPosition] = useState(-1);
+  const [playhead, setPlayhead] = useState(stoppedPlayhead);
   const [analyser, setAnalyser] = useState(null);
 
   useLayoutEffect(() => {
@@ -41,8 +42,12 @@ export function useAudioTransport(project, resetRevision, onError) {
         || requested.project !== project || requested.resetRevision !== resetRevision
         || (active.project === project && active.revision === resetRevision)) return;
       const reset = active.revision !== resetRevision;
-      if (reset) setPosition(-1);
-      active.node.port.postMessage({ type: 'project', project, reset });
+      if (reset) {
+        active.clock = null;
+        active.clockGeneration++;
+        setPlayhead(stoppedPlayhead);
+      }
+      active.node.port.postMessage({ type: 'project', project, reset, clockGeneration: active.clockGeneration });
       active.project = project;
       active.revision = resetRevision;
     });
@@ -53,7 +58,7 @@ export function useAudioTransport(project, resetRevision, onError) {
     // Fast Refresh can keep React state after disposing the browser audio connection.
     setPlaying(false);
     setStarting(false);
-    setPosition(-1);
+    setPlayhead(stoppedPlayhead);
     setAnalyser(null);
     return () => {
       const active = connection.current;
@@ -67,9 +72,25 @@ export function useAudioTransport(project, resetRevision, onError) {
   const stop = useCallback(() => {
     if (!running.current) return;
     running.current = false;
-    connection.current?.node?.port.postMessage({ type: 'stop' });
+    const active = connection.current;
+    if (active) {
+      active.clock = null;
+      active.node?.port.postMessage({ type: 'stop' });
+    }
     setPlaying(false);
-    setPosition(-1);
+    setPlayhead(stoppedPlayhead);
+  }, []);
+
+  const readClock = useCallback(() => {
+    const active = connection.current;
+    const clock = active?.clock;
+    if (!running.current || !clock || active.context.state !== 'running'
+      || active.revision !== latest.current.resetRevision) return null;
+
+    const { position, quarter, cycle, secondsPerStep } = clock;
+    const elapsed = clock.secondsInStep + (active.context.currentTime - clock.contextTime);
+    const secondsInStep = Math.min(secondsPerStep, Math.max(0, elapsed));
+    return { position, quarter, cycle, secondsInStep, secondsPerStep };
   }, []);
 
   const play = useCallback(async (start = latest.current) => {
@@ -84,7 +105,7 @@ export function useAudioTransport(project, resetRevision, onError) {
           throw new Error('AudioWorklet is unavailable here. Open the synth on localhost or over HTTPS.');
         }
         const context = new AudioContext({ sampleRate: 44_100 });
-        active = { context };
+        active = { context, clockGeneration: 0 };
         connection.current = active;
         await Promise.all([context.resume(), context.audioWorklet.addModule(workletUrl)]);
         if (connection.current !== active) return;
@@ -104,8 +125,11 @@ export function useAudioTransport(project, resetRevision, onError) {
           if (data.type === 'error') {
             stop();
             onError(data.message || 'The audio engine could not read the project.');
-          } else if (data.type === 'position' && running.current) {
-            setPosition(data.step);
+          } else if (data.type === 'position' && running.current && data.clockGeneration === active.clockGeneration) {
+            const playhead = data.step < 0 ? stoppedPlayhead : { position: data.step, quarter: data.quarter ?? 0 };
+            active.clock = data.clock ? { ...data.clock, ...playhead, cycle: data.cycle } : null;
+            setPlayhead((previous) => previous.position === playhead.position && previous.quarter === playhead.quarter
+              ? previous : playhead);
           }
         };
         node.onprocessorerror = () => {
@@ -124,7 +148,11 @@ export function useAudioTransport(project, resetRevision, onError) {
       if (connection.current !== active) return;
 
       const current = latest.current;
-      active.node.port.postMessage({ type: 'project', project: current.project, reset: true });
+      active.clock = null;
+      active.clockGeneration++;
+      active.node.port.postMessage({
+        type: 'project', project: current.project, reset: true, clockGeneration: active.clockGeneration,
+      });
       active.node.port.postMessage({ type: 'start' });
       active.project = current.project;
       active.revision = current.resetRevision;
@@ -143,5 +171,5 @@ export function useAudioTransport(project, resetRevision, onError) {
     }
   }, [onError, stop]);
 
-  return { playing, starting, position, analyser, play, stop };
+  return { playing, starting, ...playhead, analyser, play, stop, readClock };
 }

@@ -5,7 +5,7 @@ const notesPerOctave = pitchNames.length;
 const maxNote = 127;
 const isMidiNote = (note) => note >= 0 && note <= maxNote;
 const octaveOf = (note) => Math.floor(note / notesPerOctave) - 1;
-const noteName = (note) => pitchNames[note % notesPerOctave] + octaveOf(note);
+export const noteName = (note) => pitchNames[note % notesPerOctave] + octaveOf(note);
 const edge = 8;
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 

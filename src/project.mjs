@@ -1,11 +1,15 @@
 import { decodeLegacyPattern } from '../legacy-pattern.mjs';
 import { createProject, createVoice } from '../synth-core.mjs';
+import { normalizeTrackEffects } from '../track-effects.mjs';
 
 export const stepCount = 16;
+export const quartersPerStep = 4;
 export const maxTracks = 8;
 export const maxPatterns = 64;
 export const maxSongEntries = 512;
-const format = 'ts404-web:1';
+export const projectExtension = '.ts404';
+const format = 'ts404-web:2';
+const previousFormat = 'ts404-web:1';
 
 function blankSteps() {
   return Array.from({ length: stepCount }, () => ({ note: 36, gate: false, glide: false, accent: false }));
@@ -13,10 +17,12 @@ function blankSteps() {
 
 function normalizeVoice(source) {
   const defaults = createVoice();
-  const { steps: _steps, ...patch } = source;
+  const { steps: _steps, effects, ...patch } = source;
+  const trackEffects = normalizeTrackEffects(effects);
   return {
     ...defaults,
     ...patch,
+    ...(trackEffects.length > 0 && { effects: trackEffects }),
     oscillators: defaults.oscillators.map((osc, i) => ({ fineHz: 0, phase: 0, ...osc, ...patch.oscillators?.[i] })),
     fmAmount: patch.mixMode === 'fm' ? patch.fmAmount ?? defaults.fmAmount : 0,
     mixMode: patch.mixMode === 'fm' ? 'fm' : 'mix',
@@ -51,6 +57,34 @@ function validVoices(voices) {
   return Array.isArray(voices) && voices.length > 0 && voices.length <= maxTracks;
 }
 
+function normalizeEvent(entry, fallback) {
+  return {
+    note: integer(entry?.note, fallback.note, 0, 127),
+    gate: Boolean(entry?.gate),
+    glide: Boolean(entry?.glide),
+    accent: Boolean(entry?.accent),
+  };
+}
+
+function normalizeStep(entry, fallback) {
+  if (!entry) return fallback;
+  const step = normalizeEvent(entry, fallback);
+  if (Array.isArray(entry.substeps) && entry.substeps.length === quartersPerStep) {
+    step.substeps = Array.from(entry.substeps, (part) => normalizeEvent(part, step));
+  }
+  return step;
+}
+
+export function toggleStepSubdivision(step) {
+  if (step.substeps) return step.substeps[0];
+  return {
+    ...step,
+    substeps: Array.from({ length: quartersPerStep }, (_, part) => part === 0
+      ? { ...step }
+      : { note: step.note, gate: false, glide: false, accent: false }),
+  };
+}
+
 function normalizeSession(data) {
   if (!validVoices(data.voices)
       || !Array.isArray(data.patterns) || !data.patterns.length || data.patterns.length > maxPatterns) {
@@ -61,15 +95,8 @@ function normalizeSession(data) {
     ...(validVoices(patch?.voices) && { patch: normalizePatch(patch) }),
     ...(Number.isFinite(bpm) && { bpm: integer(bpm, 124, 1, 999) }),
     ...(typeof name === 'string' && name.trim() && { name: name.trim() }),
-    tracks: (validVoices(patch?.voices) ? patch.voices : data.voices).map((_, voice) => blankSteps().map((base, step) => {
-      const entry = tracks?.[voice]?.[step];
-      return entry ? {
-        note: integer(entry.note, base.note, 0, 127),
-        gate: Boolean(entry.gate),
-        glide: Boolean(entry.glide),
-        accent: Boolean(entry.accent),
-      } : base;
-    })),
+    tracks: (validVoices(patch?.voices) ? patch.voices : data.voices).map((_, voice) =>
+      blankSteps().map((base, step) => normalizeStep(tracks?.[voice]?.[step], base))),
   }));
 
   return {
@@ -103,9 +130,18 @@ export function openProject(filename, bytes) {
     });
   }
 
-  const saved = JSON.parse(new TextDecoder().decode(bytes));
-  if (saved?.format !== format) throw new Error('Choose a saved TS-404 Web project or an original .pat file.');
-  return normalizeSession(saved);
+  return decodeProject(JSON.parse(new TextDecoder().decode(bytes)));
+}
+
+export function decodeProject(data) {
+  if (data?.format !== format && data?.format !== previousFormat) {
+    throw new Error('Choose a supported TS-404 project or an original .pat file.');
+  }
+  return normalizeSession(data);
+}
+
+export function serializeProject(session, autosave) {
+  return JSON.stringify({ ...session, format, ...(autosave && { autosave }) }, null, autosave ? undefined : 2);
 }
 
 export function patchForPattern(session, index) {
@@ -239,9 +275,15 @@ export function engineProject(session, order) {
       ...voice,
       steps: indices.flatMap((pattern) => {
         const steps = session.patterns[pattern].tracks[track];
-        return steps.map((step, index) => index === stepCount - 1 && step.glide
-          ? { ...step, glideTo: steps[0].note }
-          : step);
+        const firstNote = (steps[0].substeps?.[0] ?? steps[0]).note;
+        return steps.map((step, index) => {
+          if (index !== stepCount - 1) return step;
+          if (step.substeps) {
+            const last = step.substeps.at(-1);
+            return last.glide ? { ...step, substeps: [...step.substeps.slice(0, -1), { ...last, glideTo: firstNote }] } : step;
+          }
+          return step.glide ? { ...step, glideTo: firstNote } : step;
+        });
       }),
     })),
   }));
@@ -277,6 +319,10 @@ export function setVoiceParameter(voice, path, value) {
   if (path === 'delay.time') delete target.seconds;
   if (group === 'ampEnv') {
     patch.filterEnv = { ...voice.filterEnv, [key]: value };
+    if (value === undefined && key.endsWith('Curve')) {
+      delete target[key];
+      delete patch.filterEnv[key];
+    }
     const nativeKey = {
       attack: 'attackIncrement', decay: 'decayMultiplier', release: 'releaseMultiplier',
     }[key];

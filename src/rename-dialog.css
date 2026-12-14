@@ -1,0 +1,25 @@
+.rename-dialog {
+  width: min(320px, calc(100vw - 24px));
+  padding: 16px;
+  border: 1px solid var(--divider);
+  border-radius: 4px;
+  background: var(--paper);
+  color: var(--ink);
+  box-shadow: 0 6px 22px var(--popup-shadow);
+}
+
+.rename-dialog::backdrop { background: rgb(0 0 0 / 0.25); }
+.rename-dialog form, .rename-dialog label { display: grid; gap: 8px; }
+.rename-dialog form { gap: 16px; }
+.rename-dialog input {
+  width: 100%;
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: var(--field);
+  color: var(--ink);
+  -webkit-user-select: text;
+  user-select: text;
+}
+.rename-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }

@@ -5,11 +5,14 @@ import StepSequencer from './StepSequencer.jsx';
 import PatternSequence from './PatternSequence.jsx';
 import PatternSources from './PatternSources.jsx';
 import WavePreview from './WavePreview.jsx';
+import KeyboardPanel from './KeyboardPanel.jsx';
+import { encodeLegacyPattern } from '../legacy-pattern.mjs';
 import { trackEffectsTail } from '../track-effects.mjs';
 import {
   addImportedPatterns, addPattern, addVoice, bpmForPattern, changePatternTempo, createSession,
-  duplicatePatternSlot, engineProject, maxPatterns, maxSongEntries, maxTracks, movePatternSlot,
-  openProject, patchForPattern, projectExtension, removePatternSlot, replacePattern, serializeProject,
+  duplicatePatternSlot, duplicateVoice, engineProject, isPatternFile, maxPatterns, maxSongEntries, maxTracks, movePatternSlot,
+  openProject, patchForPattern, patternExtension, projectExtension, quartersPerStep, removePatternSlot, removeVoice,
+  renamePattern, renameVoice, replacePattern, serializeProject, snapshotPattern,
   setPatternVoices, setVoiceParameter, stepCount, toggleStepSubdivision,
 } from './project.mjs';
 import { useAudioTransport } from './useAudioTransport.js';
@@ -24,6 +27,20 @@ function canTransposeNotes(steps, semitones) {
     const shifted = note + semitones;
     return shifted >= 0 && shifted <= 127;
   }));
+}
+
+function recordTrackNote(steps, note, clock) {
+  const step = clock.position % steps.length;
+  const progress = clock.secondsInStep / clock.secondsPerStep;
+  const divisions = steps[step].substeps ? quartersPerStep : 1;
+  const offset = Math.round(progress * divisions);
+  const index = (step + Number(offset === divisions)) % steps.length;
+  const target = steps[index];
+  const record = (event) => ({ ...event, note, gate: true, glide: false });
+  const changed = target.substeps
+    ? { ...target, substeps: target.substeps.map((event, at) => at === offset % divisions ? record(event) : event) }
+    : record(target);
+  return steps.with(index, changed);
 }
 
 function createEditor() {
@@ -78,6 +95,8 @@ export default function App() {
   const [exporting, setExporting] = useState(false);
   const [playbackMode, setPlaybackMode] = useState('sequence');
   const [waveMode, setWaveMode] = useState('note');
+  const [keyboardMode, setKeyboardMode] = useState(false);
+  const [recordingTarget, setRecordingTarget] = useState(null);
   const inputRef = useRef(null);
   const importVersion = useRef(0);
   const patternImports = useRef(new Map());
@@ -93,8 +112,8 @@ export default function App() {
   const reportError = useCallback((message) => setStatus({ message, error: true }), []);
   useProjectAutosave({ session, slotIndex, trackIndex }, reportError);
   const audio = useAudioTransport(previewing ? selectedProject : sequenceProject,
-    previewing ? patternRevision : sequenceRevision, reportError);
-  const { play, stop, playing, starting } = audio;
+    previewing ? patternRevision : sequenceRevision, reportError, previewing ? revision : null);
+  const { play, stop: stopAudio, seek, playing, starting, noteOn, noteOff, readClock, prepareKeyboard } = audio;
   const editedPattern = session.patterns[patternIndex];
   const { voices, wavetable, wavetables } = patchForPattern(session, patternIndex);
   const steps = editedPattern.tracks[trackIndex];
@@ -107,16 +126,31 @@ export default function App() {
   const bpm = bpmForPattern(session, tempoPattern);
   const tempoLocked = session.tempoLock != null;
   const availableSlots = Math.min(maxPatterns - session.patterns.length, maxSongEntries - playlist.length);
+  const recording = recordingTarget?.patternIndex === patternIndex && recordingTarget.trackIndex === trackIndex
+    && recordingTarget.revision === revision;
+
+  const stop = useCallback(() => {
+    setRecordingTarget(null);
+    stopAudio();
+    noteOff();
+  }, [noteOff, stopAudio]);
 
   const playSource = useCallback((mode) => {
     if (starting) return;
+    if (mode === 'sequence') setRecordingTarget(null);
     setPlaybackMode(mode);
     if (!playing) {
       play(mode === 'pattern'
-        ? { project: selectedProject, resetRevision: patternRevision }
+        ? { project: selectedProject, resetRevision: patternRevision, patternLoopRevision: revision }
         : { project: sequenceProject, resetRevision: sequenceRevision });
     }
-  }, [starting, playing, play, selectedProject, patternRevision, sequenceProject, sequenceRevision]);
+  }, [starting, playing, play, selectedProject, patternRevision, revision, sequenceProject, sequenceRevision]);
+
+  useEffect(() => {
+    if (recordingTarget && (!recording || (!playing && !starting))) setRecordingTarget(null);
+  }, [playing, recording, recordingTarget, starting]);
+
+  useEffect(() => () => noteOff(), [noteOff, patternIndex, projectVersion, trackIndex]);
 
   useLayoutEffect(() => {
     const root = document.documentElement;
@@ -143,8 +177,8 @@ export default function App() {
   }, [playSource, stop, playing]);
 
   const loadPattern = useCallback(async (filename, read, targetIndex) => {
-    if (!/\.pat$/i.test(filename)) {
-      reportError('Choose an original .pat file to load into the selected pattern.');
+    if (!isPatternFile(filename)) {
+      reportError('Choose a .ts404-pattern or .pat file to load into the selected pattern.');
       return;
     }
     const version = importVersion.current;
@@ -196,20 +230,32 @@ export default function App() {
     setStatus({ message, error: false });
   }, [availableSlots, reportError]);
 
+  function replaceSession(next, message) {
+    importVersion.current++;
+    patternImports.current.clear();
+    setRecordingTarget(null);
+    setEditor((current) => ({
+      session: next.playlist.length ? next : { ...next, playlist: [0] },
+      trackIndex: 0, slotIndex: 0, revision: current.revision + 1,
+    }));
+    setProjectVersion((value) => value + 1);
+    setStatus({ message, error: false });
+  }
+
+  function newProject() {
+    if (!window.confirm('Start a new project? This replaces the project in this browser. Use Save first to keep a copy.')) return;
+    stop();
+    setPlaybackMode('sequence');
+    replaceSession(createSession({ blank: true }), 'New project started.');
+  }
+
   async function loadSession(file) {
     const version = ++importVersion.current;
     patternImports.current.clear();
     try {
       const next = openProject(file.name, await file.arrayBuffer());
       if (version !== importVersion.current) return;
-      importVersion.current++;
-      patternImports.current.clear();
-      setEditor((current) => ({
-        session: next.playlist.length ? next : { ...next, playlist: [0] },
-        trackIndex: 0, slotIndex: 0, revision: current.revision + 1,
-      }));
-      setProjectVersion((value) => value + 1);
-      setStatus({ message: 'Loaded ' + file.name, error: false });
+      replaceSession(next, 'Loaded ' + file.name);
     } catch (error) {
       if (version === importVersion.current) reportError(error.message || 'The project could not be opened.');
     }
@@ -220,13 +266,49 @@ export default function App() {
     const [file] = input.files;
     if (!file) return;
     input.value = '';
-    if (/\.pat$/i.test(file.name)) loadPattern(file.name, () => file.arrayBuffer(), patternIndex);
+    if (isPatternFile(file.name)) loadPattern(file.name, () => file.arrayBuffer(), patternIndex);
     else loadSession(file);
   }
 
   function saveProject() {
     download(serializeProject(session), 'application/json', projectExtension, session.title);
     setStatus({ message: 'Project saved.', error: false });
+  }
+
+  function renamePatternSlot(slot, name) {
+    setEditor((current) => {
+      const next = renamePattern(current.session, current.session.playlist[slot], name);
+      return next === current.session ? current : { ...current, session: next };
+    });
+  }
+
+  function exportPatternSlot(slot, mode) {
+    const index = session.playlist[slot];
+    if (index === undefined) return;
+    const snapshot = snapshotPattern(session, index);
+    try {
+      if (mode === 'legacy') {
+        const [{ tracks, legacyPatternIndex }] = snapshot.patterns;
+        const original = snapshot.legacySource
+          ? Uint8Array.from(atob(snapshot.legacySource), (byte) => byte.charCodeAt(0))
+          : undefined;
+        const buffer = encodeLegacyPattern({
+          bpm: snapshot.bpm,
+          master: snapshot.baseMaster,
+          voices: snapshot.voices.map((voice, track) => ({ ...voice, steps: tracks[track] })),
+          wavetable: snapshot.wavetable,
+          wavetables: snapshot.wavetables,
+        }, { original, patternIndex: legacyPatternIndex ?? 0, allowApproximate: true });
+        if (snapshot.voices.some((voice) => !voice.filter.legacy)
+            && !window.confirm('Save a Windows .pat? The original synthesizer will approximate some of this pattern’s sound settings.')) return;
+        download(buffer, 'application/octet-stream', '.pat', snapshot.title);
+      } else {
+        download(serializeProject(snapshot), 'application/json', patternExtension, snapshot.title);
+      }
+      setStatus({ message: 'Saved ' + snapshot.title, error: false });
+    } catch (error) {
+      reportError(error.message || 'The pattern could not be saved.');
+    }
   }
 
   async function exportWav() {
@@ -263,6 +345,10 @@ export default function App() {
     setEditor((current) => ({ ...current, session: { ...current.session, master } }));
   }
 
+  function setContinuousLfo(continuousLfo) {
+    setEditor((current) => ({ ...current, session: { ...current.session, continuousLfo } }));
+  }
+
   const selectTrack = useCallback((index) => {
     setEditor((current) => ({ ...current, trackIndex: index }));
   }, []);
@@ -276,6 +362,47 @@ export default function App() {
       };
     });
   }, []);
+
+  const renameTrack = useCallback((track, name) => {
+    setEditor((current) => {
+      const pattern = current.session.playlist[current.slotIndex];
+      const next = renameVoice(current.session, pattern, track, name);
+      return next === current.session ? current : { ...current, session: next };
+    });
+  }, []);
+
+  const duplicateTrack = useCallback((track) => {
+    setEditor((current) => {
+      const pattern = current.session.playlist[current.slotIndex];
+      const next = duplicateVoice(current.session, pattern, track);
+      return next === current.session ? current : {
+        ...current, session: next, trackIndex: patchForPattern(next, pattern).voices.length - 1,
+      };
+    });
+  }, []);
+
+  const removeTrack = useCallback((track) => {
+    const patch = patchForPattern(session, patternIndex);
+    const voice = patch.voices[track];
+    if (!voice || patch.voices.length <= 1) return false;
+    const affected = patch === session ? session.patterns.filter((pattern) => !pattern.patch).length : 1;
+    const scope = affected > 1 ? `Its steps will be removed from ${affected} patterns that share this track.` : 'Its steps and effects will be removed.';
+    if (!window.confirm(`Remove ${voice.name || `Track ${track + 1}`}? ${scope}`)) return false;
+
+    stop();
+    setEditor((current) => {
+      const pattern = current.session.playlist[current.slotIndex];
+      if (pattern !== patternIndex || patchForPattern(current.session, pattern).voices[track] !== voice) return current;
+      const next = removeVoice(current.session, pattern, track);
+      if (next === current.session) return current;
+      const lastTrack = patchForPattern(next, pattern).voices.length - 1;
+      return {
+        ...current, session: next, revision: current.revision + 1,
+        trackIndex: Math.min(current.trackIndex - Number(track < current.trackIndex), lastTrack),
+      };
+    });
+    return true;
+  }, [patternIndex, session, stop]);
 
   const updateVoice = useCallback((edit) => {
     setEditor((current) => {
@@ -301,6 +428,11 @@ export default function App() {
   const chooseSlot = useCallback((index) => {
     setEditor((current) => selectSlot(current, index));
   }, []);
+
+  const activateSlot = useCallback((index) => {
+    chooseSlot(index);
+    if (playing && !previewing) seek(index * stepCount, stepCount);
+  }, [chooseSlot, playing, previewing, seek]);
 
   const addSlot = useCallback((gap) => {
     setEditor((current) => {
@@ -334,9 +466,10 @@ export default function App() {
     });
   }, []);
 
-  const updateSteps = useCallback((edit) => {
+  const updateSteps = useCallback((edit, target) => {
     setEditor((current) => {
       const index = current.session.playlist[current.slotIndex];
+      if (target && (target.patternIndex !== index || target.trackIndex !== current.trackIndex || target.revision !== current.revision)) return current;
       const patterns = current.session.patterns.map((pattern, patternNumber) => {
         if (patternNumber !== index) return pattern;
         return {
@@ -347,6 +480,30 @@ export default function App() {
       return { ...current, session: { ...current.session, patterns } };
     });
   }, []);
+
+  function toggleKeyboard() {
+    if (keyboardMode) {
+      noteOff();
+      setRecordingTarget(null);
+    } else prepareKeyboard();
+    setKeyboardMode(!keyboardMode);
+  }
+
+  function toggleRecording() {
+    if (recording) setRecordingTarget(null);
+    else {
+      setRecordingTarget({ patternIndex, trackIndex, revision });
+      playSource('pattern');
+    }
+  }
+
+  function playKeyboardNote(note, velocity) {
+    noteOn({ project: selectedProject, trackIndex, note, velocity });
+    if (recording) {
+      const clock = readClock();
+      if (clock) updateSteps((track) => recordTrackNote(track, note, clock), recordingTarget);
+    }
+  }
 
   const editStep = useCallback((index, key, value, quarter = null) => {
     updateSteps((track) => track.map((step, position) => {
@@ -398,8 +555,9 @@ export default function App() {
       <header className="instrument-header">
         <h1 className="brand">TS<span>404</span></h1>
         <div className="file-actions">
+          <button type="button" aria-label="New project" disabled={starting} onClick={newProject}>New</button>
           <button id="open" type="button" aria-label="Open pattern or project" onClick={() => inputRef.current.click()}>Open</button>
-          <input id="file" ref={inputRef} type="file" accept={projectExtension + ',.pat,.json'} hidden onChange={chooseFile} />
+          <input id="file" ref={inputRef} type="file" accept={[projectExtension, patternExtension, '.pat', '.json'].join(',')} hidden onChange={chooseFile} />
           <PatternSources patternIndex={patternIndex} onLoadPattern={loadPattern} onError={reportError} />
           <button id="save" type="button" aria-label="Save project" onClick={saveProject}>Save</button>
           <button id="export" type="button" disabled={exporting} onClick={exportWav}>Export WAV</button>
@@ -430,6 +588,7 @@ export default function App() {
           audio={audio}
           playbackMode={playbackMode}
           onPlay={playSource}
+          onStop={stop}
         />
       </header>
 
@@ -439,14 +598,19 @@ export default function App() {
         patterns={session.patterns}
         selectedSlot={slotIndex}
         activeSlot={activeSlot}
+        continuousLfo={session.continuousLfo}
+        onContinuousLfoChange={setContinuousLfo}
         canAdd={availableSlots > 0}
         canDuplicate={availableSlots > 0}
         onSelectSlot={chooseSlot}
+        onActivateSlot={activateSlot}
         onAddSlot={addSlot}
         onMoveSlot={moveSlot}
         onDuplicateSlot={duplicateSlot}
         onRemoveSlot={removeSlot}
         onDropFiles={dropPatterns}
+        onRenamePattern={renamePatternSlot}
+        onExportPattern={exportPatternSlot}
       />
 
       <StepSequencer
@@ -459,6 +623,11 @@ export default function App() {
         canAddTrack={voices.length < maxTracks}
         onTrackChange={selectTrack}
         onAddTrack={newTrack}
+        onRenameTrack={renameTrack}
+        onDuplicateTrack={duplicateTrack}
+        onRemoveTrack={removeTrack}
+        keyboardMode={keyboardMode}
+        onToggleKeyboard={toggleKeyboard}
         onToggleMute={toggleMute}
         onStepChange={editStep}
         onToggleSplit={toggleStepSplit}
@@ -467,6 +636,15 @@ export default function App() {
         canTransposeUp={canTransposeNotes(steps, 1)}
         onTranspose={transposeNotes}
         onRandomize={randomizeSteps}
+      />
+
+      <KeyboardPanel
+        enabled={keyboardMode}
+        recording={recording}
+        starting={starting}
+        onRecord={toggleRecording}
+        onNoteOn={playKeyboardNote}
+        onNoteOff={noteOff}
       />
 
       <Rack

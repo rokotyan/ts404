@@ -18,19 +18,35 @@ function closeConnection(connection) {
   if (context.state !== 'closed') context.close().catch(() => {});
 }
 
-export function useAudioTransport(project, resetRevision, onError) {
+function syncProject(active, { project, resetRevision, patternLoopRevision }) {
+  if (active.project === project && active.revision === resetRevision) return false;
+  const reset = active.revision !== resetRevision;
+  const keepPosition = reset && patternLoopRevision != null && active.patternLoopRevision === patternLoopRevision;
+  if (reset) {
+    active.clock = null;
+    active.clockGeneration++;
+  }
+  active.node.port.postMessage({ type: 'project', project, reset, keepPosition, clockGeneration: active.clockGeneration });
+  active.project = project;
+  active.revision = resetRevision;
+  active.patternLoopRevision = patternLoopRevision;
+  return reset && !keepPosition;
+}
+
+export function useAudioTransport(project, resetRevision, onError, patternLoopRevision) {
   const connection = useRef(null);
-  const latest = useRef({ project, resetRevision });
+  const latest = useRef({ project, resetRevision, patternLoopRevision });
   const pending = useRef(false);
   const running = useRef(false);
+  const heldNote = useRef(null);
   const [playing, setPlaying] = useState(false);
   const [starting, setStarting] = useState(false);
   const [playhead, setPlayhead] = useState(stoppedPlayhead);
   const [analyser, setAnalyser] = useState(null);
 
   useLayoutEffect(() => {
-    latest.current = { project, resetRevision };
-  }, [project, resetRevision]);
+    latest.current = { project, resetRevision, patternLoopRevision };
+  }, [project, resetRevision, patternLoopRevision]);
 
   useEffect(() => {
     const active = connection.current;
@@ -39,17 +55,8 @@ export function useAudioTransport(project, resetRevision, onError) {
     const frame = requestAnimationFrame(() => {
       const requested = latest.current;
       if (connection.current !== active
-        || requested.project !== project || requested.resetRevision !== resetRevision
-        || (active.project === project && active.revision === resetRevision)) return;
-      const reset = active.revision !== resetRevision;
-      if (reset) {
-        active.clock = null;
-        active.clockGeneration++;
-        setPlayhead(stoppedPlayhead);
-      }
-      active.node.port.postMessage({ type: 'project', project, reset, clockGeneration: active.clockGeneration });
-      active.project = project;
-      active.revision = resetRevision;
+        || requested.project !== project || requested.resetRevision !== resetRevision) return;
+      if (syncProject(active, requested)) setPlayhead(stoppedPlayhead);
     });
     return () => cancelAnimationFrame(frame);
   }, [project, resetRevision]);
@@ -65,6 +72,7 @@ export function useAudioTransport(project, resetRevision, onError) {
       connection.current = null;
       pending.current = false;
       running.current = false;
+      heldNote.current = null;
       closeConnection(active);
     };
   }, []);
@@ -81,6 +89,14 @@ export function useAudioTransport(project, resetRevision, onError) {
     setPlayhead(stoppedPlayhead);
   }, []);
 
+  const seek = useCallback((step, patternLength) => {
+    const active = connection.current;
+    if (!running.current || !active?.node) return;
+    syncProject(active, latest.current);
+    active.clock = null;
+    active.node.port.postMessage({ type: 'seek', step, patternLength, clockGeneration: ++active.clockGeneration });
+  }, []);
+
   const readClock = useCallback(() => {
     const active = connection.current;
     const clock = active?.clock;
@@ -93,20 +109,23 @@ export function useAudioTransport(project, resetRevision, onError) {
     return { position, quarter, cycle, secondsInStep, secondsPerStep };
   }, []);
 
-  const play = useCallback(async (start = latest.current) => {
-    if (pending.current || running.current) return;
-    latest.current = start;
-    pending.current = true;
-    setStarting(true);
+  const noteOff = useCallback((note) => {
+    const held = heldNote.current;
+    if (!held || (note != null && note !== held.note)) return;
+    heldNote.current = null;
+    connection.current?.node?.port.postMessage({ type: 'note-off' });
+  }, []);
+
+  const getConnection = useCallback(async () => {
     let active = connection.current;
-    try {
-      if (!active) {
-        if (!window.AudioContext || !window.AudioWorkletNode) {
-          throw new Error('AudioWorklet is unavailable here. Open the synth on localhost or over HTTPS.');
-        }
-        const context = new AudioContext({ sampleRate: 44_100 });
-        active = { context, clockGeneration: 0 };
-        connection.current = active;
+    if (!active) {
+      if (!window.AudioContext || !window.AudioWorkletNode) {
+        throw new Error('AudioWorklet is unavailable here. Open the synth on localhost or over HTTPS.');
+      }
+      const context = new AudioContext({ sampleRate: 44_100 });
+      active = { context, clockGeneration: 0 };
+      connection.current = active;
+      active.ready = (async () => {
         await Promise.all([context.resume(), context.audioWorklet.addModule(workletUrl)]);
         if (connection.current !== active) return;
 
@@ -123,7 +142,8 @@ export function useAudioTransport(project, resetRevision, onError) {
 
         node.port.onmessage = ({ data }) => {
           if (data.type === 'error') {
-            stop();
+            if (data.audition) noteOff();
+            else stop();
             onError(data.message || 'The audio engine could not read the project.');
           } else if (data.type === 'position' && running.current && data.clockGeneration === active.clockGeneration) {
             const playhead = data.step < 0 ? stoppedPlayhead : { position: data.step, quarter: data.quarter ?? 0 };
@@ -133,6 +153,7 @@ export function useAudioTransport(project, resetRevision, onError) {
           }
         };
         node.onprocessorerror = () => {
+          noteOff();
           stop();
           setAnalyser(null);
           connection.current = null;
@@ -140,13 +161,62 @@ export function useAudioTransport(project, resetRevision, onError) {
           onError('The audio engine stopped. Press Play to reconnect.');
         };
         context.onstatechange = () => {
-          if (context.state !== 'running') stop();
+          if (context.state !== 'running') {
+            noteOff();
+            stop();
+          }
         };
-      } else if (active.context.state !== 'running') {
-        await active.context.resume();
-      }
-      if (connection.current !== active) return;
+      })();
+    }
 
+    try {
+      await active.ready;
+      if (connection.current !== active) return null;
+      if (active.context.state !== 'running') await active.context.resume();
+      return connection.current === active ? active : null;
+    } catch (error) {
+      if (connection.current === active) {
+        active.failed = true;
+        connection.current = null;
+        closeConnection(active);
+        setAnalyser(null);
+      }
+      if (active.failed) throw error;
+      return null;
+    }
+  }, [noteOff, onError, stop]);
+
+  const prepareKeyboard = useCallback(() => {
+    getConnection().catch((error) => onError(error.message || 'Keyboard audio could not start.'));
+  }, [getConnection, onError]);
+
+  const noteOn = useCallback(async ({ project, trackIndex, note, velocity }) => {
+    if (!Number.isInteger(note) || note < 0 || note > 127) return;
+    const held = { note };
+    heldNote.current = held;
+    try {
+      const active = await getConnection();
+      if (!active || heldNote.current !== held) return;
+      active.node.port.postMessage({
+        type: 'note-on', trackIndex, note, velocity, ...(active.auditionProject !== project && { project }),
+      });
+      active.auditionProject = project;
+    } catch (error) {
+      if (heldNote.current === held) {
+        heldNote.current = null;
+        onError(error.message || 'The keyboard note could not start.');
+      }
+    }
+  }, [getConnection, onError]);
+
+  const play = useCallback(async (start = latest.current) => {
+    if (pending.current || running.current) return;
+    latest.current = start;
+    pending.current = true;
+    setStarting(true);
+    try {
+      const active = await getConnection();
+      if (!active) return;
       const current = latest.current;
       active.clock = null;
       active.clockGeneration++;
@@ -156,20 +226,16 @@ export function useAudioTransport(project, resetRevision, onError) {
       active.node.port.postMessage({ type: 'start' });
       active.project = current.project;
       active.revision = current.resetRevision;
+      active.patternLoopRevision = current.patternLoopRevision;
       running.current = true;
       setPlaying(true);
     } catch (error) {
-      if (connection.current === active) {
-        connection.current = null;
-        closeConnection(active);
-        setAnalyser(null);
-        onError(error.message || 'Audio playback could not start.');
-      }
+      onError(error.message || 'Audio playback could not start.');
     } finally {
       pending.current = false;
       setStarting(false);
     }
-  }, [onError, stop]);
+  }, [getConnection, onError]);
 
-  return { playing, starting, ...playhead, analyser, play, stop, readClock };
+  return { playing, starting, ...playhead, analyser, play, stop, seek, readClock, prepareKeyboard, noteOn, noteOff };
 }

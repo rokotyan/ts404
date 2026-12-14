@@ -250,7 +250,8 @@ button:hover:not(:disabled) { background-color: var(--field); border-color: var(
   position: relative;
   display: flex;
   align-items: center;
-  min-width: 88px;
+  justify-content: center;
+  min-width: 42px;
   min-height: 42px;
   padding: 7px 11px;
   font-weight: 600;
@@ -275,6 +276,8 @@ button:hover:not(:disabled) { background-color: var(--field); border-color: var(
 .sequencer-controls { flex-wrap: wrap; gap: 7px 12px; }
 .step-tools { flex-wrap: wrap; }
 .sequencer-controls button { min-height: 28px; padding-inline: 7px; }
+.sequencer-controls .step-icon-button { display: grid; place-items: center; flex: 0 0 auto; width: 30px; padding: 0; }
+.sequencer-controls .step-icon-button[aria-pressed='true'] { color: var(--paper); background: var(--ink); border-color: var(--ink); }
 .track-picker-label, .pitch-tools > span { color: var(--muted); font-size: 0.8rem; }
 .tracks button { min-width: 26px; padding-inline: 4px; font-family: var(--mono); }
 .tracks button[aria-pressed='true'], #mute[aria-pressed='true'] { background: var(--ink); border-color: var(--ink); color: var(--paper); }
@@ -564,7 +567,7 @@ kbd { padding: 2px 4px; border: 1px solid var(--line); border-radius: 2px; font:
   .master-fader { width: 74px; }
   .tempo input { width: 51px; }
   .tempo-lock { width: 24px; }
-  .sequence-slot { min-width: 70px; padding-inline: 8px; }
+  .sequence-slot { padding-inline: 8px; }
   .sequencer-controls { width: 100%; }
   .track-picker { flex-wrap: wrap; }
   .tracks { flex-wrap: wrap; }

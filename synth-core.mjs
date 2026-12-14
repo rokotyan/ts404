@@ -6,6 +6,7 @@ const MAX_VOICES = 8;
 const MAX_STEPS = 8192;
 const QUARTERS_PER_STEP = 4;
 const MAX_DELAY_SECONDS = 4;
+const PATTERN_TRANSITION_SECONDS = 0.003;
 const LEGACY_SAMPLE_RATE = 44100;
 const PCM16_SCALE = 32768;
 const NATIVE_TRACK_SCALE = PCM16_SCALE / 4;
@@ -129,7 +130,7 @@ function makeDriveTable(shape, threshold) {
   });
 }
 
-function normalizeVoice(source, sampleRate, bpm, tables) {
+function normalizeVoice(source, sampleRate, bpm, tables, continuousLfo) {
   const defaults = createVoice();
   const oscillators = [0, 1].map(index => normalizeOscillator(
     source.oscillators?.[index] ?? {},
@@ -167,6 +168,9 @@ function normalizeVoice(source, sampleRate, bpm, tables) {
     effects: normalizeTrackEffects(source.effects),
     volume,
     muted: Boolean(source.muted),
+    continuousLfo,
+    respectInitialGate: Boolean(source.respectInitialGate),
+    followPitchOnRests: source.followPitchOnRests !== false,
     leftPan: Math.cos((pan + 1) * Math.PI / 4),
     rightPan: Math.sin((pan + 1) * Math.PI / 4),
     osc1: oscillators[0],
@@ -217,6 +221,7 @@ function normalizeVoice(source, sampleRate, bpm, tables) {
       driveThreshold: Math.round(number(source.driveThreshold, 0, 0, 9)),
       leftPan: Math.min(1, 1 - pan),
       rightPan: Math.min(1, 1 + pan),
+      cutDelayAtZeroLevel: source.cutDelayAtZeroLevel === true,
       delaySend: Math.round(delayMix * 128),
       delayFeedback: Math.round(delayFeedback * 128),
       delayLeftGain: 64 - Math.max(0, Math.round(delayPan * 64)),
@@ -225,12 +230,12 @@ function normalizeVoice(source, sampleRate, bpm, tables) {
   };
 }
 
-function normalizeProject(project, sampleRate) {
+function normalizeProject(project, sampleRate, continuousLfo = project?.continuousLfo === true) {
   const bpm = number(project?.bpm, 124, 1, 999);
   const table = normalizeTable(project?.wavetable);
   const tables = [0, 1].map(index => normalizeTable(project?.wavetables?.[index]) ?? table);
   const sources = Array.isArray(project?.voices) ? project.voices : [];
-  const voices = sources.slice(0, MAX_VOICES).map(source => normalizeVoice(source ?? {}, sampleRate, bpm, tables));
+  const voices = sources.slice(0, MAX_VOICES).map(source => normalizeVoice(source ?? {}, sampleRate, bpm, tables, continuousLfo));
 
   return {
     bpm,
@@ -249,22 +254,60 @@ function stepLength(project, sampleRate) {
     : sampleRate * 60 / (project.bpm * 4);
 }
 
+function sameOscillatorRouting(before, after) {
+  if (before.wave !== after.wave || before.phase !== after.phase) return false;
+  if (before.wave !== 'custom' || before.table === after.table) return true;
+  return before.table && after.table && before.table.length === after.table.length
+    && before.table.every((sample, index) => sample === after.table[index]);
+}
+
+function delayRouting(voice) {
+  const send = voice.legacySettings?.delaySend ?? voice.delayMix;
+  return send > 0 ? `${voice.delayFrames}:${voice.pingPong}` : null;
+}
+
+function legacyDelayGroups(voices) {
+  const groups = new Map();
+  return voices.map((voice, index) => {
+    if (!voice.legacySettings?.delaySend) return null;
+    const key = LegacyDelay.key(voice);
+    if (!groups.has(key)) groups.set(key, index);
+    return groups.get(key);
+  });
+}
+
+function canContinuePatch(before, after) {
+  if (before.voices.length !== after.voices.length) return false;
+  const beforeDelayGroups = legacyDelayGroups(before.voices);
+  const afterDelayGroups = legacyDelayGroups(after.voices);
+  return before.voices.every((voice, index) => {
+    const next = after.voices[index];
+    if (Boolean(voice.legacySettings) !== Boolean(next.legacySettings) || voice.filterMode !== next.filterMode
+        || voice.mode !== next.mode || voice.sync !== next.sync || delayRouting(voice) !== delayRouting(next)
+        || beforeDelayGroups[index] !== afterDelayGroups[index]
+        || !sameOscillatorRouting(voice.osc1, next.osc1) || !sameOscillatorRouting(voice.osc2, next.osc2)) return false;
+    const inserts = voice.effects.filter((effect) => effect.enabled);
+    const nextInserts = next.effects.filter((effect) => effect.enabled);
+    return inserts.length === nextInserts.length && inserts.every((effect, index) => effect.type === nextInserts[index].type);
+  });
+}
+
 function substepsOf(step) {
   return Array.isArray(step?.substeps) && step.substeps.length === QUARTERS_PER_STEP
     ? step.substeps : undefined;
 }
 
-function beginVoiceEvent(voice, position, quarter, frames, substeps) {
+function beginVoiceEvent(voice, position, quarter, frames, substeps, previousEvent, elapsedFrames = 0) {
   const { steps } = voice.config;
   const index = position % steps.length;
   const previousStep = steps[(index + steps.length - 1) % steps.length];
   const nextStep = steps[(index + 1) % steps.length];
   const step = substeps ? substeps[quarter] : steps[index];
   const previous = substeps && quarter > 0
-    ? substeps[quarter - 1] : substepsOf(previousStep)?.[QUARTERS_PER_STEP - 1] ?? previousStep;
+    ? substeps[quarter - 1] : previousEvent ?? substepsOf(previousStep)?.[QUARTERS_PER_STEP - 1] ?? previousStep;
   const next = substeps && quarter < QUARTERS_PER_STEP - 1
     ? substeps[quarter + 1] : substepsOf(nextStep)?.[0] ?? nextStep;
-  voice.beginEvent(step, previous, next, frames);
+  voice.beginEvent(step, previous, next, frames, false, elapsedFrames);
 }
 
 class Envelope {
@@ -404,6 +447,14 @@ class Voice {
     this.reset();
   }
 
+  get lfoPhaseInCycles() {
+    return this.lfoPhase;
+  }
+
+  set lfoPhaseInCycles(phase) {
+    this.lfoPhase = phase;
+  }
+
   reset() {
     const config = this.config;
     this.noise = this.seed;
@@ -456,14 +507,15 @@ class Voice {
     this.beginEvent(steps[index], undefined, steps[(index + 1) % steps.length], frames);
   }
 
-  beginEvent(step, _previous, next, frames) {
+  beginEvent(step, _previous, next, frames, held = false, elapsedFrames = 0) {
     const config = this.config;
     const continues = this.slideToGate;
     this.slideToGate = Boolean(step?.gate && step.glide && next?.gate);
     this.gateCountdown = 0;
     this.pitchDelta = 0;
 
-    if (!step?.gate) {
+    const gateFrames = held || step?.glide ? Infinity : Math.max(1, frames * config.gateLength);
+    if (!step?.gate || elapsedFrames >= gateFrames) {
       this.release();
       return;
     }
@@ -473,13 +525,14 @@ class Voice {
     if (step.glide) {
       this.targetPitch = frequency(number(step.glideTo ?? next?.note, 45, 0, 127));
       this.pitchDelta = (this.targetPitch - this.pitch) / frames;
+      this.pitch += this.pitchDelta * elapsedFrames;
     }
     this.accent = step.accent;
     if (!continues) {
       this.amp.trigger(config.ampEnv);
       this.filterEnv.trigger(config.filterEnv);
     }
-    this.gateCountdown = step.glide ? Infinity : Math.max(1, frames * config.gateLength);
+    this.gateCountdown = gateFrames - elapsedFrames;
   }
 
   release() {
@@ -627,7 +680,11 @@ export class SynthEngine {
     this.setNormalizedProject(normalizeProject(project, this.sampleRate), options);
   }
 
-  setNormalizedProject(normalized, {reset = false} = {}) {
+  holdNote(trackIndex, note) {
+    this.voices[trackIndex]?.beginEvent({note, gate: true}, undefined, undefined, this.samplesPerStep, true);
+  }
+
+  setNormalizedProject(normalized, {reset = false, continuePatch = false} = {}) {
     const previousStepLength = this.samplesPerStep;
     this.project = normalized;
     this.samplesPerStep = stepLength(normalized, this.sampleRate);
@@ -643,7 +700,7 @@ export class SynthEngine {
       if (!config.effects.length) return null;
       const existing = reset ? null : this.trackEffects?.[index];
       if (!existing) return new TrackEffectChain(this.sampleRate, config.effects);
-      existing.setEffects(config.effects);
+      existing.setEffects(config.effects, {reusePositions: continuePatch});
       return existing;
     });
 
@@ -651,10 +708,13 @@ export class SynthEngine {
     for (const voice of this.voices) {
       const { config } = voice;
       if (!config.legacySettings) continue;
+      const previousDelay = voice.delay;
       voice.delay = null;
       if (!config.legacySettings.delaySend) continue;
       const key = LegacyDelay.key(config);
-      const delay = delays.get(key) ?? (reset ? undefined : this.legacyDelays?.get(key)) ?? new LegacyDelay(config);
+      const existing = continuePatch ? previousDelay : this.legacyDelays?.get(key);
+      const delay = delays.get(key) ?? (reset ? undefined : existing) ?? new LegacyDelay(config);
+      if (continuePatch) delay.setConfig(config);
       voice.delay = delay;
       delays.set(key, delay);
     }
@@ -695,17 +755,19 @@ export class SynthEngine {
     return this.samplesPerStep * ((QUARTERS_PER_STEP - 1 - this.quarter) / QUARTERS_PER_STEP);
   }
 
-  beginBaseStep() {
-    this.quarter = 0;
+  beginBaseStep(previousEvents, elapsed = 0) {
+    const quarterLength = this.samplesPerStep / QUARTERS_PER_STEP;
+    this.quarter = Math.min(QUARTERS_PER_STEP - 1, Math.floor(elapsed / quarterLength));
     this.hasActiveSubsteps = false;
     this.activeSubsteps.length = 0;
-    if (!this.project.hasSubsteps) {
+    if (!this.project.hasSubsteps && !previousEvents && elapsed === 0) {
       for (const voice of this.voices) voice.beginStep(this.step, this.samplesPerStep);
       return;
     }
 
     // Subtract the next boundary from the remaining base frames, including fractional carry.
-    const frames = Math.ceil(this.samplesToStep - this.quarterEnd());
+    const elapsedInQuarter = Math.max(0, Math.floor(elapsed - this.quarter * quarterLength));
+    const frames = elapsedInQuarter + Math.ceil(this.samplesToStep - this.quarterEnd());
     for (let index = 0; index < this.voices.length; index++) {
       const voice = this.voices[index];
       const { steps } = voice.config;
@@ -714,8 +776,12 @@ export class SynthEngine {
         this.activeSubsteps[index] = substeps;
         this.hasActiveSubsteps = true;
       }
-      beginVoiceEvent(voice, this.step, this.quarter, substeps ? frames : this.samplesPerStep, substeps);
+      const previous = previousEvents?.[index];
+      if (previous && voice instanceof Voice) voice.slideToGate = Boolean(previous.gate && previous.glide);
+      beginVoiceEvent(voice, this.step, this.quarter, substeps ? frames : this.samplesPerStep,
+        substeps, previous, substeps ? elapsedInQuarter : Math.floor(elapsed));
     }
+    if (!this.hasActiveSubsteps) this.quarter = 0;
   }
 
   beginNextQuarter() {
@@ -799,6 +865,12 @@ export class SynthEngine {
 class PlaybackEngine {
   constructor(sampleRate, project) {
     this.engine = new SynthEngine(sampleRate, {voices: []});
+    const transitionFrames = Math.round(sampleRate * PATTERN_TRANSITION_SECONDS);
+    this.outgoingLeft = new Float32Array(transitionFrames);
+    this.outgoingRight = new Float32Array(transitionFrames);
+    this.transitionMix = Float32Array.from({length: transitionFrames}, (_, frame) => (
+      (1 - Math.cos(Math.PI * frame / (transitionFrames - 1))) * 0.5
+    ));
     this.setProject(project, {reset: true});
   }
 
@@ -832,12 +904,13 @@ class PlaybackEngine {
     return this.engine.voices;
   }
 
-  setProject(project, {reset = false} = {}) {
+  setProject(project, {reset = false, keepPosition = false} = {}) {
     const sources = Array.isArray(project?.segments) ? project.segments : [project];
+    const continuousLfo = project?.continuousLfo === true;
     let offset = 0;
     let frames = 0;
     const segments = sources.map((source) => {
-      const settings = normalizeProject(source, this.engine.sampleRate);
+      const settings = normalizeProject(source, this.engine.sampleRate, continuousLfo);
       const length = stepLength(settings, this.engine.sampleRate) * settings.steps;
       const entry = {settings, offset, length};
       offset += settings.steps;
@@ -847,18 +920,41 @@ class PlaybackEngine {
     if (!segments.length || offset > MAX_STEPS) {
       throw new RangeError('Choose a sequence with between 1 and 8192 steps.');
     }
+    if (project?.continueCompatiblePatches === true && segments.length > 1) {
+      segments.forEach((entry, index) => {
+        const previous = segments[(index + segments.length - 1) % segments.length];
+        entry.continuesPrevious = canContinuePatch(previous.settings, entry.settings);
+      });
+    }
 
     const previous = this.segments;
     const stable = previous?.length === segments.length && (
       segments.length === 1 || previous.every((entry, index) => entry.settings.steps === segments[index].settings.steps)
     );
+    const position = this.step;
+    const cursor = keepPosition && this.playing && this.steps === offset ? this.playbackCursor() : null;
+    const regroup = !cursor && !reset && !stable && this.playing && position >= 0 && this.steps === offset;
+    const restart = reset || (!stable && !regroup);
+    if (regroup) {
+      // A live edit can split or join patches without changing the current sequencer step.
+      const cycle = this.cycle;
+      this.segment = segments.findLastIndex((entry) => entry.offset <= position);
+      this.engine.step = position - segments[this.segment].offset;
+      this.sequenceCycle = cycle;
+      this.engine.cycle = cycle;
+    }
     this.segments = segments;
+    this.continuousLfo = continuousLfo;
     this.steps = offset;
     this.framesPerCycle = frames;
-    const restart = reset || !stable;
+    if (cursor) {
+      this.moveToStep(cursor.step, cursor.progress, cursor.cycle);
+      return;
+    }
     if (restart) {
       this.segment = 0;
       this.sequenceCycle = 0;
+      this.transitionFrame = this.outgoingLeft.length;
     }
     const active = segments[this.segment];
     this.engine.setNormalizedProject(active.settings, {reset: restart});
@@ -871,6 +967,7 @@ class PlaybackEngine {
     if (this.segment !== 0) this.engine.setNormalizedProject(first.settings);
     this.segment = 0;
     this.sequenceCycle = 0;
+    this.transitionFrame = this.outgoingLeft.length;
     this.engine.start();
     this.remaining = first.length;
   }
@@ -882,22 +979,109 @@ class PlaybackEngine {
 
   advance() {
     // Keep fractional frames from the finished segment on the sample clock.
-    const carry = this.remaining;
-    if (++this.segment === this.segments.length) {
-      this.segment = 0;
-      this.sequenceCycle++;
+    const next = (this.segment + 1) % this.segments.length;
+    if (next === 0) this.sequenceCycle++;
+    if (this.segments[next].continuesPrevious) this.continueTo(next, this.remaining);
+    else this.transitionTo(next, 0, this.remaining);
+  }
+
+  continueTo(segment, carry) {
+    const previousEvents = this.engine.voices.map((voice, index) => {
+      const {steps} = voice.config;
+      return this.engine.activeSubsteps[index]?.[this.engine.quarter] ?? steps[this.engine.step % steps.length];
+    });
+    const next = this.segments[segment];
+    this.segment = segment;
+    this.engine.setNormalizedProject(next.settings, {continuePatch: true});
+    if (!this.continuousLfo) for (const voice of this.engine.voices) voice.lfoPhaseInCycles = 0;
+    this.engine.step = 0;
+    this.engine.samplesToStep = this.engine.samplesPerStep + carry;
+    this.engine.beginBaseStep(previousEvents);
+    this.remaining = next.length + carry;
+  }
+
+  seek(step, patternLength = 0) {
+    if (!this.playing || !Number.isInteger(step) || step < 0 || step >= this.steps) return;
+    let destination = step;
+    let progress = 0;
+    if (patternLength !== 0) {
+      if (!Number.isInteger(patternLength) || patternLength < 1 || step % patternLength !== 0
+          || step + patternLength > this.steps) return;
+      const {step: liveStep, progress: liveProgress} = this.playbackCursor();
+      const stepInPattern = liveStep % patternLength;
+      if (liveStep - stepInPattern === step) return;
+      destination += stepInPattern;
+      progress = liveProgress;
     }
-    const next = this.segments[this.segment];
+    this.moveToStep(destination, progress);
+  }
+
+  playbackCursor() {
+    const {samplesPerStep, samplesToStep} = this.engine;
+    const atBoundary = samplesToStep <= 0;
+    const nextStep = this.step + Number(atBoundary);
+    return {
+      step: nextStep % this.steps,
+      progress: clamp(atBoundary ? -samplesToStep / samplesPerStep : 1 - samplesToStep / samplesPerStep,
+        0, 1 - Number.EPSILON),
+      cycle: this.cycle + Number(nextStep === this.steps),
+    };
+  }
+
+  moveToStep(step, progress, cycle = this.cycle) {
+    const segment = this.segments.findLastIndex((entry) => entry.offset <= step);
+    this.transitionTo(segment, step - this.segments[segment].offset, 0, progress);
+    this.engine.cycle = cycle;
+    this.sequenceCycle = cycle;
+  }
+
+  transitionTo(segment, startStep, carry, progress = 0) {
+    // The outgoing crossfade renders ahead, so capture the phase at the boundary.
+    const lfoPhases = this.continuousLfo ? this.engine.voices.map((voice) => voice.lfoPhaseInCycles) : [];
+    const next = this.segments[segment];
     this.engine.stop();
+    // Capture the outgoing release and effects before the next patch resets them.
+    this.engine.render(this.outgoingLeft, this.outgoingRight);
+    this.transitionFrame = 0;
+    this.segment = segment;
     this.engine.setNormalizedProject(next.settings);
     this.engine.start();
+    for (let index = 0; index < Math.min(lfoPhases.length, this.engine.voices.length); index++) {
+      this.engine.voices[index].lfoPhaseInCycles = lfoPhases[index];
+    }
+    this.engine.step = startStep - 1;
     this.engine.samplesToStep = carry;
-    this.remaining = next.length + carry;
+    this.remaining = (next.settings.steps - startStep) * this.engine.samplesPerStep + carry;
+    if (progress > 0) {
+      const elapsed = this.engine.samplesPerStep * progress;
+      this.engine.step = startStep;
+      this.engine.samplesToStep = this.engine.samplesPerStep - elapsed;
+      this.engine.beginBaseStep(undefined, elapsed);
+      this.remaining -= elapsed;
+    }
+  }
+
+  blendTransition(left, right, start, length) {
+    const total = this.outgoingLeft.length;
+    const end = start + Math.min(length, total - this.transitionFrame);
+    for (let index = start; index < end; index++) {
+      const frame = this.transitionFrame++;
+      const mix = this.transitionMix[frame];
+      const outgoingLeft = this.outgoingLeft[frame];
+      const outgoingRight = this.outgoingRight[frame];
+      if (right) {
+        left[index] = outgoingLeft * (1 - mix) + left[index] * mix;
+        right[index] = outgoingRight * (1 - mix) + right[index] * mix;
+      } else {
+        left[index] = (outgoingLeft + outgoingRight) * 0.5 * (1 - mix) + left[index] * mix;
+      }
+    }
   }
 
   render(left, right, onChunk) {
     if (this.segments.length === 1 || !this.playing) {
       this.engine.render(left, right);
+      this.blendTransition(left, right, 0, left.length);
       onChunk?.(0, left.length, this.engine.project.hasLegacyVoices);
       return;
     }
@@ -908,6 +1092,7 @@ class PlaybackEngine {
       const end = offset + size;
       if (offset === 0 && end === left.length) this.engine.render(left, right);
       else this.engine.render(left.subarray(offset, end), right?.subarray(offset, end));
+      this.blendTransition(left, right, offset, size);
       onChunk?.(offset, size, this.engine.project.hasLegacyVoices);
       this.remaining -= size;
       offset = end;

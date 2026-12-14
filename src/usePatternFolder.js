@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { isPatternFile, patternFileExtension } from './project.mjs';
 
-const extension = /\.pat$/i;
 const fileOrder = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 const databaseName = 'ts404-patterns';
 const storeName = 'folders';
@@ -9,16 +9,18 @@ let pendingWrites = Promise.resolve();
 
 function formatPatternFolder(folderName, patterns) {
   const basenames = new Map();
-  for (const { file } of patterns) {
-    const basename = file.name.toLowerCase();
-    basenames.set(basename, (basenames.get(basename) ?? 0) + 1);
+  const namedPatterns = patterns.map((pattern) => ({
+    ...pattern,
+    basename: pattern.file.name.replace(patternFileExtension, '') || pattern.file.name,
+  }));
+  for (const { basename } of namedPatterns) {
+    const key = basename.toLowerCase();
+    basenames.set(key, (basenames.get(key) ?? 0) + 1);
   }
 
-  const entries = patterns.map(({ relativePath, file }) => {
+  const entries = namedPatterns.map(({ relativePath, file, basename }) => {
     const filename = file.name;
-    const label = basenames.get(filename.toLowerCase()) > 1
-      ? relativePath
-      : filename.replace(extension, '') || filename;
+    const label = basenames.get(basename.toLowerCase()) > 1 ? relativePath : basename;
     return { id: relativePath, label, filename, relativePath, file };
   });
   entries.sort((left, right) => fileOrder.compare(left.filename, right.filename)
@@ -36,7 +38,7 @@ export function readPatternFolder(files) {
     const path = file.webkitRelativePath || file.name;
     const separator = path.indexOf('/');
     if (separator > 0) roots.add(path.slice(0, separator));
-    if (extension.test(file.name)) patterns.push({ path, file });
+    if (isPatternFile(file.name)) patterns.push({ path, file });
   }
 
   const folderName = roots.size === 1 ? roots.values().next().value : '';
@@ -118,7 +120,7 @@ export async function restorePatternFolder() {
   const patterns = [];
   for (const entry of snapshot.files) {
     const { filename, relativePath, lastModified, type, data } = entry ?? {};
-    if (typeof filename !== 'string' || !extension.test(filename)
+    if (typeof filename !== 'string' || !isPatternFile(filename)
       || typeof relativePath !== 'string' || relativePath.split('/').at(-1) !== filename || paths.has(relativePath)
       || !(data instanceof Blob || data instanceof ArrayBuffer)) continue;
 

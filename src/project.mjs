@@ -8,8 +8,14 @@ export const maxTracks = 8;
 export const maxPatterns = 64;
 export const maxSongEntries = 512;
 export const projectExtension = '.ts404';
+export const patternExtension = '.ts404-pattern';
+export const patternFileExtension = /\.(?:pat|ts404-pattern)$/i;
 const format = 'ts404-web:2';
 const previousFormat = 'ts404-web:1';
+
+export function isPatternFile(filename) {
+  return patternFileExtension.test(filename);
+}
 
 function blankSteps() {
   return Array.from({ length: stepCount }, () => ({ note: 36, gate: false, glide: false, accent: false }));
@@ -17,11 +23,13 @@ function blankSteps() {
 
 function normalizeVoice(source) {
   const defaults = createVoice();
-  const { steps: _steps, effects, ...patch } = source;
+  const { steps: _steps, effects, name, ...patch } = source;
   const trackEffects = normalizeTrackEffects(effects);
+  const title = normalizedTrackName(name);
   return {
     ...defaults,
     ...patch,
+    ...(title && { name: title }),
     ...(trackEffects.length > 0 && { effects: trackEffects }),
     oscillators: defaults.oscillators.map((osc, i) => ({ fineHz: 0, phase: 0, ...osc, ...patch.oscillators?.[i] })),
     fmAmount: patch.mixMode === 'fm' ? patch.fmAmount ?? defaults.fmAmount : 0,
@@ -34,6 +42,10 @@ function normalizeVoice(source) {
     lfo: { ...defaults.lfo, ...patch.lfo },
     delay: { pan: 0, ...defaults.delay, ...patch.delay },
   };
+}
+
+function normalizedTrackName(name) {
+  return typeof name === 'string' ? name.trim() : '';
 }
 
 function integer(value, fallback, min, max) {
@@ -50,6 +62,7 @@ function normalizePatch(data) {
     voices: data.voices.map(normalizeVoice),
     wavetable: data.wavetable ? Array.from(data.wavetable) : undefined,
     wavetables: data.wavetables ? data.wavetables.map((table) => table ? Array.from(table) : null) : undefined,
+    ...(typeof data.legacySource === 'string' && data.legacySource.length <= 65_536 && { legacySource: data.legacySource }),
   };
 }
 
@@ -91,10 +104,11 @@ function normalizeSession(data) {
     throw new Error('This file does not contain a supported TS-404 project.');
   }
 
-  const patterns = data.patterns.map(({ tracks, patch, bpm, name }) => ({
+  const patterns = data.patterns.map(({ tracks, patch, bpm, name, legacyPatternIndex }) => ({
     ...(validVoices(patch?.voices) && { patch: normalizePatch(patch) }),
     ...(Number.isFinite(bpm) && { bpm: integer(bpm, 124, 1, 999) }),
     ...(typeof name === 'string' && name.trim() && { name: name.trim() }),
+    ...(Number.isInteger(legacyPatternIndex) && legacyPatternIndex >= 0 && legacyPatternIndex < maxPatterns && { legacyPatternIndex }),
     tracks: (validVoices(patch?.voices) ? patch.voices : data.voices).map((_, voice) =>
       blankSteps().map((base, step) => normalizeStep(tracks?.[voice]?.[step], base))),
   }));
@@ -105,6 +119,7 @@ function normalizeSession(data) {
     title: String(data.title ?? 'Untitled pattern'),
     bpm: integer(data.bpm, 128, 1, 999),
     tempoLock: integer(data.tempoLock, null, 1, 999),
+    continuousLfo: data.continuousLfo === true,
     master: level(data.master, 0.8),
     baseMaster: level(data.baseMaster, 1),
     patterns,
@@ -114,23 +129,35 @@ function normalizeSession(data) {
   };
 }
 
-export function createSession() {
+export function createSession({ blank = false } = {}) {
   const initial = createProject();
-  const tracks = initial.voices.map((voice) => voice.steps);
-  return normalizeSession({ ...initial, baseMaster: initial.master, master: 1, title: 'Initial pattern', patterns: [{ tracks }] });
+  const tracks = initial.voices.map((voice) => blank ? blankSteps() : voice.steps);
+  const title = blank ? 'Untitled project' : 'Initial pattern';
+  return normalizeSession({ ...initial, baseMaster: initial.master, master: 1, title, patterns: [{ tracks }] });
 }
 
 export function openProject(filename, bytes) {
   if (/\.pat$/i.test(filename)) {
     const decoded = decodeLegacyPattern(bytes);
+    const source = ArrayBuffer.isView(bytes)
+      ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      : new Uint8Array(bytes);
     return normalizeSession({
       ...decoded,
-      master: decoded.masterVolume,
+      voices: decoded.voices.map((voice, legacyVoiceIndex) => ({ ...voice, legacyVoiceIndex })),
+      patterns: decoded.patterns.map((pattern, legacyPatternIndex) => ({ ...pattern, legacyPatternIndex })),
+      legacySource: btoa(Array.from(source, (byte) => String.fromCharCode(byte)).join('')),
+      master: 1,
+      baseMaster: decoded.masterVolume,
       title: filename.replace(/\.pat$/i, ''),
     });
   }
 
-  return decodeProject(JSON.parse(new TextDecoder().decode(bytes)));
+  const session = decodeProject(JSON.parse(new TextDecoder().decode(bytes)));
+  if (filename.toLowerCase().endsWith(patternExtension) && session.patterns.length !== 1) {
+    throw new Error('A web pattern file must contain exactly one pattern.');
+  }
+  return session;
 }
 
 export function decodeProject(data) {
@@ -167,13 +194,16 @@ function updatePattern(session, index, update) {
 
 function importedPattern(imported) {
   const sourceIndex = imported.playlist[0] ?? 0;
-  const { tracks } = imported.patterns[sourceIndex];
-  const { master, voices, wavetable, wavetables } = imported;
+  const { tracks, name, legacyPatternIndex } = imported.patterns[sourceIndex];
+  const sourcePatch = patchForPattern(imported, sourceIndex);
+  const { voices, wavetable, wavetables, legacySource } = sourcePatch;
+  const master = imported.master * (sourcePatch === imported ? imported.baseMaster : sourcePatch.master);
   return {
     tracks,
-    name: imported.title,
-    bpm: imported.bpm,
-    patch: { master, voices, wavetable, wavetables },
+    name: name ?? imported.title,
+    bpm: bpmForPattern(imported, sourceIndex),
+    legacyPatternIndex,
+    patch: { master, voices, wavetable, wavetables, legacySource },
   };
 }
 
@@ -181,22 +211,84 @@ export function replacePattern(session, index, imported) {
   return updatePattern(session, index, () => importedPattern(imported));
 }
 
+export function renamePattern(session, index, name) {
+  const title = name.trim() || undefined;
+  if (!session.patterns[index] || session.patterns[index].name === title) return session;
+  return updatePattern(session, index, (pattern) => ({ ...pattern, name: title }));
+}
+
+export function snapshotPattern(session, index) {
+  const { name, tracks, legacyPatternIndex } = session.patterns[index];
+  const patch = patchForPattern(session, index);
+  const { voices, wavetable, wavetables, legacySource } = patch;
+  const title = name ?? 'Pattern ' + (index + 1);
+  return {
+    title,
+    bpm: bpmForPattern(session, index),
+    master: 1,
+    baseMaster: patch === session ? session.baseMaster : patch.master,
+    voices,
+    wavetable,
+    wavetables,
+    legacySource,
+    patterns: [{ name: title, tracks, legacyPatternIndex }],
+    playlist: [0],
+  };
+}
+
 export function setPatternVoices(session, index, voices) {
   if (!session.patterns[index].patch) return { ...session, voices };
   return updatePattern(session, index, (pattern) => ({ ...pattern, patch: { ...pattern.patch, voices } }));
 }
 
-export function addVoice(session, index = 0) {
-  const patch = patchForPattern(session, index);
-  const updated = setPatternVoices(session, index, [...patch.voices, normalizeVoice(createVoice())]);
+function updateTrackLanes(session, index, voices, update) {
+  const usesSharedRack = !session.patterns[index].patch;
+  const updated = setPatternVoices(session, index, voices);
   return {
     ...updated,
     patterns: updated.patterns.map((pattern, at) => (
-      at === index || (patch === session && !pattern.patch)
-        ? { ...pattern, tracks: [...pattern.tracks, blankSteps()] }
+      at === index || (usesSharedRack && !pattern.patch)
+        ? { ...pattern, tracks: update(pattern.tracks, at === index) }
         : pattern
     )),
   };
+}
+
+function appendVoice(session, index, voice, steps) {
+  const { voices } = patchForPattern(session, index);
+  return updateTrackLanes(session, index, [...voices, voice],
+    (tracks, isSelectedPattern) => [...tracks, isSelectedPattern ? steps : blankSteps()]);
+}
+
+export function addVoice(session, index = 0) {
+  return appendVoice(session, index, normalizeVoice(createVoice()), blankSteps());
+}
+
+export function renameVoice(session, index, trackIndex, name) {
+  if (!session.patterns[index]) return session;
+  const { voices } = patchForPattern(session, index);
+  const voice = voices[trackIndex];
+  const title = normalizedTrackName(name);
+  if (!voice || (voice.name ?? '') === title) return session;
+  const { name: _name, ...patch } = voice;
+  const renamed = title ? { ...patch, name: title } : patch;
+  return setPatternVoices(session, index, voices.with(trackIndex, renamed));
+}
+
+export function duplicateVoice(session, index, trackIndex) {
+  const steps = session.patterns[index]?.tracks[trackIndex];
+  if (!steps) return session;
+  const { voices } = patchForPattern(session, index);
+  if (voices.length >= maxTracks || !voices[trackIndex]) return session;
+  return appendVoice(session, index, structuredClone(voices[trackIndex]), structuredClone(steps));
+}
+
+export function removeVoice(session, index, trackIndex) {
+  if (!Number.isInteger(index) || !session.patterns[index] || !Number.isInteger(trackIndex)) return session;
+  const { voices } = patchForPattern(session, index);
+  if (voices.length <= 1 || !voices[trackIndex]) return session;
+  return updateTrackLanes(session, index, voices.toSpliced(trackIndex, 1),
+    (tracks) => tracks.toSpliced(trackIndex, 1));
 }
 
 function insertPatterns(session, patterns, gap) {
@@ -227,12 +319,12 @@ export function duplicatePatternSlot(session, slot) {
   const index = session.playlist[slot];
   const source = session.patterns[index];
   if (!source) return session;
-  const { voices, wavetable, wavetables } = patchForPattern(session, index);
+  const { voices, wavetable, wavetables, legacySource } = patchForPattern(session, index);
   const copy = {
     ...source,
     name: source.name ?? 'Pattern ' + (index + 1),
     bpm: source.bpm ?? session.bpm,
-    patch: { voices, wavetable, wavetables, master: source.patch?.master ?? session.baseMaster ?? 1 },
+    patch: { voices, wavetable, wavetables, legacySource, master: source.patch?.master ?? session.baseMaster ?? 1 },
   };
   return insertPatterns(session, [copy], slot + 1);
 }
@@ -256,23 +348,45 @@ export function removePatternSlot(session, slot) {
   };
 }
 
+function soundPatchKey({ voices, wavetable, wavetables }) {
+  const soundVoices = voices.map(({ name: _name, legacyVoiceIndex: _originalTrack, steps: _steps, effects, ...voice }) => ({
+    ...voice,
+    followPitchOnRests: voice.followPitchOnRests !== false,
+    effects: effects?.filter(({ enabled }) => enabled !== false).map(({ type, params }) => ({ type, params })) ?? [],
+  }));
+  return JSON.stringify([soundVoices, wavetable, wavetables], (_key, value) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]]));
+  });
+}
+
 export function engineProject(session, order) {
   const groups = [];
+  const keys = new Map();
+  const keyFor = (patch) => {
+    if (!keys.has(patch)) keys.set(patch, soundPatchKey(patch));
+    return keys.get(patch);
+  };
+
   for (const index of order.length ? order : [0]) {
     const patch = patchForPattern(session, index);
     const bpm = bpmForPattern(session, index);
+    const master = patch === session ? session.baseMaster ?? 1 : patch.master;
     const previous = groups.at(-1);
-    if (previous?.patch === patch && previous.bpm === bpm) previous.order.push(index);
-    else groups.push({ patch, bpm, order: [index] });
+    if (previous?.bpm === bpm && previous.master === master
+        && (previous.patch === patch || keyFor(previous.patch) === keyFor(patch))) previous.order.push(index);
+    else groups.push({ patch, bpm, master, order: [index] });
   }
 
-  const segments = groups.map(({ patch, bpm, order: indices }) => ({
+  const segments = groups.map(({ patch, bpm, master, order: indices }) => ({
     bpm,
-    master: session.master * (patch === session ? session.baseMaster ?? 1 : patch.master),
+    master: session.master * master,
     wavetable: patch.wavetable,
     wavetables: patch.wavetables,
     voices: patch.voices.map((voice, track) => ({
       ...voice,
+      respectInitialGate: true,
+      cutDelayAtZeroLevel: true,
       steps: indices.flatMap((pattern) => {
         const steps = session.patterns[pattern].tracks[track];
         const firstNote = (steps[0].substeps?.[0] ?? steps[0]).note;
@@ -287,7 +401,8 @@ export function engineProject(session, order) {
       }),
     })),
   }));
-  return segments.length === 1 ? segments[0] : { segments };
+  const project = segments.length === 1 ? segments[0] : { segments };
+  return { ...project, continueCompatiblePatches: true, continuousLfo: session.continuousLfo };
 }
 
 export function setVoiceParameter(voice, path, value) {

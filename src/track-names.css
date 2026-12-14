@@ -1,0 +1,10 @@
+.tracks .named-track {
+  max-width: min(8rem, 34vw);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.track-picker:has(.named-track), .tracks:has(.named-track) {
+  flex-wrap: wrap;
+  min-width: 0;
+}

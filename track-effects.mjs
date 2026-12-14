@@ -6,6 +6,13 @@ export const maxTrackEffects = 8;
 
 const parameter = (key, label, min, max, step, initial, unit = '') => ({ key, label, min, max, step, initial, unit });
 
+export const graphicEqBands = [
+  ['band31', '31', 31.5], ['band63', '63', 63], ['band125', '125', 125],
+  ['band250', '250', 250], ['band500', '500', 500], ['band1k', '1k', 1_000],
+  ['band2k', '2k', 2_000], ['band4k', '4k', 4_000], ['band8k', '8k', 8_000],
+  ['band16k', '16k', 16_000],
+].map(([key, mark, frequency]) => ({ key, mark, frequency }));
+
 export const trackEffectTypes = {
   chorus: {
     label: 'Chorus',
@@ -30,6 +37,14 @@ export const trackEffectTypes = {
       parameter('mid', 'Mid', -12, 12, 0.25, 0, 'dB'),
       parameter('frequency', 'Mid frequency', 200, 4_000, 25, 1_000, 'Hz'),
       parameter('high', 'High', -12, 12, 0.25, 0, 'dB'),
+    ],
+  },
+  graphicEq: {
+    label: 'Graphic EQ',
+    parameters: [
+      ...graphicEqBands.map(({ key, mark }) => parameter(key,
+        mark.endsWith('k') ? mark.slice(0, -1) + ' kHz' : mark + ' Hz', -15, 15, 0.5, 0, 'dB')),
+      parameter('outputDb', 'Output', -12, 12, 0.1, 0, 'dB'),
     ],
   },
   compressor: {
@@ -266,14 +281,14 @@ class Reverb extends MixedEffect {
   }
 }
 
-function eqCoefficients(type, sampleRate, frequency, gain) {
+function eqCoefficients(type, sampleRate, frequency, gain, q = 0.9) {
   if (gain === 0) return [1, 0, 0, 0, 0];
   const angle = TAU * Math.min(frequency, sampleRate * 0.45) / sampleRate;
   const cosine = Math.cos(angle);
   const sine = Math.sin(angle);
   const amplitude = 10 ** (gain / 40);
   if (type === 'peak') {
-    const alpha = sine / 1.8;
+    const alpha = sine / (2 * q);
     const normal = 1 + alpha / amplitude;
     return [(1 + alpha * amplitude) / normal, -2 * cosine / normal, (1 - alpha * amplitude) / normal,
       -2 * cosine / normal, (1 - alpha / amplitude) / normal];
@@ -297,6 +312,32 @@ function eqCoefficients(type, sampleRate, frequency, gain) {
     2 * (difference - sum * cosine) / normal, (sum - difference * cosine - damping) / normal];
 }
 
+function eqFilters(type, params, sampleRate) {
+  if (type === 'graphicEq') {
+    return graphicEqBands.map(({ key, frequency }) => eqCoefficients('peak', sampleRate, frequency, params[key], 1.4));
+  }
+  return [eqCoefficients('low', sampleRate, 180, params.low),
+    eqCoefficients('peak', sampleRate, params.frequency, params.mid),
+    eqCoefficients('high', sampleRate, 4_500, params.high)];
+}
+
+export function trackEqResponse(type, params, sampleRate = 44_100) {
+  const filters = eqFilters(type, params, sampleRate);
+  const makeup = type === 'graphicEq' ? params.outputDb : 0;
+  return (frequency) => {
+    const angle = TAU * frequency / sampleRate;
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    const cos2 = Math.cos(2 * angle);
+    const sin2 = Math.sin(2 * angle);
+    return filters.reduce((response, [b0, b1, b2, a1, a2]) => {
+      const numerator = (b0 + b1 * cos + b2 * cos2) ** 2 + (b1 * sin + b2 * sin2) ** 2;
+      const denominator = (1 + a1 * cos + a2 * cos2) ** 2 + (a1 * sin + a2 * sin2) ** 2;
+      return response + 10 * Math.log10(numerator / denominator);
+    }, makeup);
+  };
+}
+
 class StereoBiquad {
   constructor() {
     this.coefficients = new Float64Array(5);
@@ -312,7 +353,9 @@ class StereoBiquad {
 
   process(left, right, smooth) {
     const c = this.coefficients;
-    for (let index = 0; index < c.length; index += 1) c[index] += (this.target[index] - c[index]) * smooth;
+    if (smooth) {
+      for (let index = 0; index < c.length; index += 1) c[index] += (this.target[index] - c[index]) * smooth;
+    }
     this.left = c[0] * left + this.leftFirst;
     this.right = c[0] * right + this.rightFirst;
     this.leftFirst = c[1] * left - c[3] * this.left + this.leftSecond;
@@ -331,10 +374,11 @@ class Equalizer {
     this.high = new StereoBiquad();
   }
 
-  setParams({ low, mid, frequency, high }) {
-    this.low.target = eqCoefficients('low', this.rate, 180, low);
-    this.mid.target = eqCoefficients('peak', this.rate, frequency, mid);
-    this.high.target = eqCoefficients('high', this.rate, 4_500, high);
+  setParams(params) {
+    const [low, mid, high] = eqFilters('eq', params, this.rate);
+    this.low.target = low;
+    this.mid.target = mid;
+    this.high.target = high;
   }
 
   reset() {
@@ -349,6 +393,51 @@ class Equalizer {
     this.high.process(this.mid.left, this.mid.right, this.smooth);
     this.left = this.high.left;
     this.right = this.high.right;
+  }
+}
+
+class GraphicEqualizer {
+  constructor(sampleRate) {
+    this.sampleRate = sampleRate;
+    this.smooth = smoothing(sampleRate);
+    this.settleFrames = Math.ceil(sampleRate * 0.2);
+    this.filters = graphicEqBands.map(() => new StereoBiquad());
+  }
+
+  setParams(params) {
+    const targets = eqFilters('graphicEq', params, this.sampleRate);
+    this.targetGain = gainFromDb(params.outputDb);
+    this.filters.forEach((filter, index) => {
+      const gain = params[graphicEqBands[index].key];
+      if (gain === filter.gain) return;
+      filter.gain = gain;
+      filter.target = targets[index];
+      filter.remaining = this.settleFrames;
+      if (gain !== 0) filter.active = true;
+    });
+  }
+
+  reset() {
+    this.gain = this.targetGain;
+    for (const filter of this.filters) {
+      filter.reset();
+      filter.active = filter.gain !== 0;
+      filter.remaining = 0;
+    }
+  }
+
+  process(left, right) {
+    for (const filter of this.filters) {
+      if (!filter.active) continue;
+      filter.process(left, right, filter.remaining ? this.smooth : 0);
+      // After sixteen time constants, the coefficients have settled to the target.
+      if (filter.remaining && --filter.remaining === 0) filter.coefficients.set(filter.target);
+      left = filter.left;
+      right = filter.right;
+    }
+    this.gain += (this.targetGain - this.gain) * this.smooth;
+    this.left = left * this.gain;
+    this.right = right * this.gain;
   }
 }
 
@@ -441,7 +530,8 @@ class Tremolo {
   }
 }
 
-const processors = { chorus: Chorus, reverb: Reverb, eq: Equalizer, compressor: Compressor, bitcrusher: Bitcrusher, tremolo: Tremolo };
+const processors = { chorus: Chorus, reverb: Reverb, eq: Equalizer, graphicEq: GraphicEqualizer,
+  compressor: Compressor, bitcrusher: Bitcrusher, tremolo: Tremolo };
 
 export class TrackEffectChain {
   constructor(sampleRate, effects) {
@@ -452,10 +542,11 @@ export class TrackEffectChain {
     this.right = 0;
   }
 
-  setEffects(effects) {
-    const previous = new Map(this.stages.map((stage) => [stage.id, stage]));
-    this.stages = normalizeTrackEffects(effects).filter((effect) => effect.enabled).map(({ id, type, params }) => {
-      const existing = previous.get(id);
+  setEffects(effects, { reusePositions = false } = {}) {
+    const previous = this.stages;
+    const byId = reusePositions ? null : new Map(previous.map((stage) => [stage.id, stage]));
+    this.stages = normalizeTrackEffects(effects).filter((effect) => effect.enabled).map(({ id, type, params }, index) => {
+      const existing = reusePositions ? previous[index] : byId.get(id);
       if (existing?.type === type) {
         if (Object.keys(params).some((key) => params[key] !== existing.params[key])) {
           existing.processor.setParams(params);

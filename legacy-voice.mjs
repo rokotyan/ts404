@@ -70,14 +70,18 @@ export class LegacyDelay {
   }
 
   constructor(config) {
+    this.setConfig(config);
+    this.left = new Int32Array(config.delayFrames);
+    this.right = new Int32Array(config.delayFrames);
+    this.reset();
+  }
+
+  setConfig(config) {
     const { delayFeedback, delayLeftGain, delayRightGain } = config.legacySettings;
     this.feedback = delayFeedback;
     this.leftGain = delayLeftGain;
     this.rightGain = delayRightGain;
     this.pingPong = config.pingPong;
-    this.left = new Int32Array(config.delayFrames);
-    this.right = new Int32Array(config.delayFrames);
-    this.reset();
   }
 
   reset() {
@@ -131,6 +135,14 @@ export class LegacyVoice {
     if (previous && previous.osc1.phase !== osc1.phase) this.carrier = Math.trunc(osc1.phase * PHASE_LENGTH);
   }
 
+  get lfoPhaseInCycles() {
+    return this.lfoPhase / LFO_LENGTH;
+  }
+
+  set lfoPhaseInCycles(phase) {
+    this.lfoPhase = Math.floor(phase * LFO_LENGTH);
+  }
+
   reset() {
     this.filter = new LegacyFilter(this.sampleRate);
     this.carrier = Math.trunc(this.config.osc1.phase * PHASE_LENGTH);
@@ -146,6 +158,7 @@ export class LegacyVoice {
     this.started = false;
     this.slide = false;
     this.note = 45;
+    this.lastGatedNote = 45;
     this.nextNote = 45;
     this.left = 0;
     this.right = 0;
@@ -160,21 +173,28 @@ export class LegacyVoice {
     this.beginEvent(step, previous, next, frames);
   }
 
-  beginEvent(step, previous, next, frames) {
-    const { gateLength } = this.config;
+  beginEvent(step, previous, next, frames, held = false, elapsedFrames = 0) {
+    const { followPitchOnRests = true, gateLength, respectInitialGate } = this.config;
     const first = !this.started;
+    const glide = Boolean(step?.glide);
+    const gateFrames = held || glide ? Infinity : Math.trunc(frames * gateLength);
+    // Sequencer playback waits for an enabled gate. Native audio comparisons retain the original startup trigger.
+    if ((first && !step?.gate && (respectInitialGate || !followPitchOnRests)) || elapsedFrames > gateFrames + 1) return;
     if (first) {
       this.started = true;
       this.envelope = 1;
     }
     if (first || (step?.gate && !previous?.glide)) this.beginEnvelopeStage('attack', ENVELOPE_PEAK);
-    this.note = Number.isFinite(step?.note) ? clamp(step.note, 0, 127) : 45;
-    const nextNote = step?.glideTo ?? next?.note;
+    const note = Number.isFinite(step?.note) ? clamp(step.note, 0, 127) : 45;
+    if (step?.gate) this.lastGatedNote = note;
+    this.note = followPitchOnRests ? note : this.lastGatedNote;
+    const nextNote = (followPitchOnRests ? step?.glideTo : undefined) ?? next?.note;
     this.nextNote = Number.isFinite(nextNote) ? clamp(nextNote, 0, 127) : this.note;
-    this.slide = Boolean(step?.glide);
-    this.stepFrame = 0;
+    this.slide = glide && (followPitchOnRests || Boolean(step?.gate && next?.gate));
+    this.stepFrame = elapsedFrames;
     this.stepFrames = frames;
-    this.gateFrames = this.slide ? Infinity : Math.trunc(frames * gateLength);
+    // Preserve the envelope's timing even when an outgoing pitch slide is suppressed.
+    this.gateFrames = gateFrames;
   }
 
   release() {
@@ -224,10 +244,11 @@ export class LegacyVoice {
   }
 
   tick() {
+    if (!this.started && !this.config.continuousLfo) return;
+    this.lfoPhase = (this.lfoPhase + this.lfoIncrement) % LFO_LENGTH;
     if (!this.started) return;
 
     const { osc1, osc2, lfoTarget, legacySettings: settings } = this.config;
-    this.lfoPhase = (this.lfoPhase + this.lfoIncrement) % LFO_LENGTH;
     const lfo = this.lfoTable[this.lfoPhase >>> 17];
     const modulation = Math.imul(lfo, settings.lfoAmount);
     const pitchChange = lfoTarget === 'pitch' ? Math.imul(modulation, 12) >> 20 : 0;
@@ -276,6 +297,7 @@ export class LegacyVoice {
     const dry = muted ? 0 : (output * settings.volume) >> 7;
     this.left = Math.trunc(dry * settings.leftPan);
     this.right = Math.trunc(dry * settings.rightPan);
-    if (this.delay && !muted) this.delay.send += (output * settings.delaySend) >> 8;
+    const delayCut = settings.cutDelayAtZeroLevel && settings.volume === 0;
+    if (this.delay && !muted && !delayCut) this.delay.send += (output * settings.delaySend) >> 8;
   }
 }

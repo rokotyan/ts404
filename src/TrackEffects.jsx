@@ -1,9 +1,13 @@
 import { useRef, useState } from 'react';
 import { createTrackEffect, maxTrackEffects, trackEffectTypes } from '../track-effects.mjs';
 import Select from './components/Select.jsx';
+import { CompressorPanel } from './components/audio-ui/devices/compressor/panel.jsx';
+import { GraphicEqPanel } from './components/audio-ui/devices/graphic-eq/panel.jsx';
 import './track-effects.css';
 
-const addOptions = Object.entries(trackEffectTypes).map(([value, { label }]) => ({ value, label }));
+const addOptions = Object.entries(trackEffectTypes)
+  .filter(([type]) => type !== 'eq')
+  .map(([value, { label }]) => ({ value, label }));
 const noEffects = [];
 
 function formatParameter(value, unit) {
@@ -19,6 +23,8 @@ export default function TrackEffects({ effects = noEffects, onEffectsChange, Par
   const selected = effects.find((effect) => effect.id === selectedId) ?? effects[0];
   const index = effects.indexOf(selected);
   const definition = selected && trackEffectTypes[selected.type];
+  const compressor = selected?.type === 'compressor';
+  const equalizer = selected?.type === 'eq' || selected?.type === 'graphicEq';
 
   function add(type) {
     if (!Object.hasOwn(trackEffectTypes, type) || effects.length >= maxTrackEffects) return;
@@ -29,6 +35,27 @@ export default function TrackEffects({ effects = noEffects, onEffectsChange, Par
 
   function edit(change) {
     onEffectsChange(effects.map((effect) => effect.id === selected.id ? { ...effect, ...change } : effect));
+  }
+
+  function changeParameter(key, value) {
+    edit({ params: { ...selected.params, [key]: value } });
+  }
+
+  function parameterControl({ key, label, min, max, step, unit }) {
+    return (
+      <Parameter
+        key={selected.id + '-' + key}
+        label={label}
+        labelPrefix={definition.label}
+        min={min}
+        max={max}
+        step={step}
+        scale={unit === 'Hz' ? 'log' : undefined}
+        value={selected.params[key]}
+        display={(value) => formatParameter(value, unit)}
+        onChange={(value) => changeParameter(key, value)}
+      />
+    );
   }
 
   function move(offset) {
@@ -80,29 +107,27 @@ export default function TrackEffects({ effects = noEffects, onEffectsChange, Par
         </ol>
       )}
       {definition && (
-        <div className="track-effect-editor" role="group" aria-label={definition.label + ' settings'}>
+        <div className="track-effect-editor" data-device-panel={compressor || equalizer || undefined}
+          role="group" aria-label={definition.label + ' settings'}>
           <div className="track-effect-actions">
             <button type="button" aria-pressed={!selected.enabled} onClick={() => edit({ enabled: !selected.enabled })}>Bypass</button>
             <button type="button" disabled={index === 0} onClick={() => move(-1)}>Move earlier</button>
             <button type="button" disabled={index === effects.length - 1} onClick={() => move(1)}>Move later</button>
             <button type="button" onClick={remove}>Remove</button>
           </div>
-          <div className="track-effect-knobs">
-            {definition.parameters.map(({ key, label, min, max, step, unit }) => (
-              <Parameter
-                key={selected.id + '-' + key}
-                label={label}
-                labelPrefix={definition.label}
-                min={min}
-                max={max}
-                step={step}
-                scale={unit === 'Hz' ? 'log' : undefined}
-                value={selected.params[key]}
-                display={(value) => formatParameter(value, unit)}
-                onChange={(value) => edit({ params: { ...selected.params, [key]: value } })}
-              />
-            ))}
-          </div>
+          {compressor ? (
+            <CompressorPanel key={selected.id} enabled={selected.enabled} value={selected.params}
+              onValueChange={changeParameter}>
+              {definition.parameters.map(parameterControl)}
+            </CompressorPanel>
+          ) : equalizer ? (
+            <GraphicEqPanel key={selected.id} type={selected.type} enabled={selected.enabled} value={selected.params}
+              onValueChange={changeParameter}>
+              {parameterControl(definition.parameters.find(({ key }) => key === (selected.type === 'eq' ? 'frequency' : 'outputDb')))}
+            </GraphicEqPanel>
+          ) : (
+            <div className="track-effect-knobs">{definition.parameters.map(parameterControl)}</div>
+          )}
         </div>
       )}
     </section>

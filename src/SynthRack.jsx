@@ -78,6 +78,7 @@ const outputParameters = [
   range('pan', 'Pan', -1, 1, 0.01, panText),
   range('drive', 'Distortion', 0, 1, 0.01),
 ];
+const restPitchOption = { ...checkbox('followPitchOnRests', 'Follow pitch on rests'), defaultChecked: true };
 
 function KnobParameter({ label, labelPrefix, value, min, max, step, scale, display, onChange }) {
   const numericValue = Number.parseFloat(value);
@@ -118,7 +119,7 @@ function KnobParameter({ label, labelPrefix, value, min, max, step, scale, displ
 }
 
 function SynthParameter({ parameter, voice, wavetable, wavetables, onParameterChange }) {
-  const { path, label, options, checkbox } = parameter;
+  const { path, label, options, checkbox, defaultChecked = false } = parameter;
   const segments = path.split('.');
   const value = segments.reduce((target, segment) => target?.[segment], voice);
   const change = (next) => onParameterChange(path, next);
@@ -173,7 +174,7 @@ function SynthParameter({ parameter, voice, wavetable, wavetables, onParameterCh
     return (
       <label className="parameter parameter-switch">
         <span>{label}</span>
-        <input type="checkbox" checked={Boolean(value)} onChange={(event) => change(event.currentTarget.checked)} />
+        <input type="checkbox" checked={Boolean(value ?? defaultChecked)} onChange={(event) => change(event.currentTarget.checked)} />
       </label>
     );
   }
@@ -367,7 +368,7 @@ function EnvelopePlot({ envelope, legacy, gateRelease, notePreview, onParameterC
           className="envelope"
           role="group"
           aria-label="Amplitude envelope editor"
-          aria-description={decayOff ? 'Decay is off. The preview uses a step without slide.' : undefined}
+          aria-description={decayOff ? 'Decay is off. The preview shows the gate and release of one note without slide.' : undefined}
           value={points}
           minPoints={points.length}
           maxPoints={points.length}
@@ -438,7 +439,8 @@ function EnvelopePlot({ envelope, legacy, gateRelease, notePreview, onParameterC
 
 function Module({ id, title, parameters, voice, bpm, notePreview, wavetable, wavetables, onParameterChange }) {
   const decayOff = id === 'envelope' && isDecayOff(voice);
-  const gateRelease = decayOff ? (voice.gateLength < 1 ? voice.gateLength * 15 / bpm : Infinity) : undefined;
+  const eventDuration = 15 / bpm / (notePreview?.quarter == null ? 1 : 4);
+  const gateRelease = decayOff ? voice.gateLength * eventDuration : undefined;
   const renderParameter = (parameter) => (
     <SynthParameter
       key={parameter.path}
@@ -450,6 +452,7 @@ function Module({ id, title, parameters, voice, bpm, notePreview, wavetable, wav
     />
   );
   const options = parameters.filter((parameter) => parameter.options || parameter.checkbox);
+  if (id === 'envelope' && voice.filter.legacy) options.push(restPitchOption);
 
   return (
     <section className={'module module-' + id}>

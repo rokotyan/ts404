@@ -1,0 +1,31 @@
+.keyboard-panel { padding-inline: var(--gutter); }
+.keyboard-panel-header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-bottom: 8px; }
+.keyboard-panel-header h2 { margin: 0; }
+.keyboard-hint { color: var(--muted); font-size: 0.8rem; }
+.keyboard-hint kbd { font: inherit; font-family: var(--mono); }
+.keyboard-record { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+.keyboard-record span { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+.keyboard-record[aria-pressed='true'] { background: var(--accent-wash); border-color: var(--accent-line); }
+.performance-piano { height: 92px; max-width: 760px; }
+.performance-key {
+  top: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: end;
+  align-items: center;
+  gap: 2px;
+  min-height: 0;
+  padding: 0 0 5px;
+  border-radius: 0 0 3px 3px;
+  font: 0.78rem / 1 var(--mono);
+}
+.performance-piano .performance-key[data-color='white'] { height: 100%; color: #29292b; background: #eae9e6; border-color: #acaaa7; }
+.performance-piano .performance-key[data-color='black'] { height: 59%; color: #f1f1f3; background: #29292e; border-color: #17181b; z-index: 1; }
+.performance-piano .performance-key[data-selected] { color: var(--paper); background: var(--accent); border-color: var(--accent); }
+.performance-key:focus-visible { outline-offset: -3px; }
+.performance-key-pitch { opacity: 0.68; font-size: 0.63rem; }
+
+@media (max-width: 540px) {
+  .performance-piano { height: 76px; }
+  .performance-key-pitch { display: none; }
+}

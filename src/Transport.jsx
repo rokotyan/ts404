@@ -131,9 +131,9 @@ function Tempo({ bpm, tempoKey, locked, onChange, onToggleLock }) {
 
 export default function Transport({
   bpm, theme, tempoKey, tempoLocked, onToggleTempoLock, master, projectVersion,
-  onTempoChange, onMasterChange, audio, playbackMode, onPlay,
+  onTempoChange, onMasterChange, audio, playbackMode, onPlay, onStop,
 }) {
-  const { playing, starting, stop } = audio;
+  const { playing, starting } = audio;
   const playingPattern = playing && playbackMode === 'pattern';
   const playingSequence = playing && playbackMode === 'sequence';
   const formatVolume = (value) => Math.round(value * 100) + '%';
@@ -151,7 +151,7 @@ export default function Transport({
           disabled={playingSequence || starting} onClick={() => onPlay('sequence')}>
           <span className="play-symbol" aria-hidden="true" />Sequence
         </button>
-        <button id="stop" className="stop" type="button" aria-label="Stop" title="Stop playback" disabled={!playing} onClick={stop}>
+        <button id="stop" className="stop" type="button" aria-label="Stop" title="Stop playback" disabled={!playing} onClick={onStop}>
           <span className="stop-symbol" aria-hidden="true" />
         </button>
       </div>

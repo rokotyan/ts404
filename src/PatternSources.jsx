@@ -17,7 +17,7 @@ export default memo(function PatternSources({ patternIndex, onLoadPattern, onErr
       <input id="pattern-folder" {...directoryInputProps} />
       {(folderName || folderOptions.length > 0) && (
         <Select className="folder-select" value="" aria-label="Patterns in selected folder"
-          placeholder={folderOptions.length ? folderName || 'Folder patterns' : 'No .pat files in ' + folderName}
+          placeholder={folderOptions.length ? folderName || 'Folder patterns' : 'No patterns in ' + folderName}
           title={folderName} options={folderOptions} disabled={!folderOptions.length} onValueChange={loadFolderPattern} />
       )}
     </>

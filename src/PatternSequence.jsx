@@ -1,5 +1,7 @@
 import { memo, useLayoutEffect, useRef, useState } from 'react';
 import * as ContextMenu from '@radix-ui/react-context-menu';
+import RenameDialog from './RenameDialog.jsx';
+import { isPatternFile } from './project.mjs';
 
 const SEQUENCE_DRAG_TYPE = 'application/x-ts404-sequence';
 
@@ -30,15 +32,21 @@ function gapAt(strip, x, y, count) {
 
 export default memo(function PatternSequence({
   projectVersion, playlist, patterns, selectedSlot, activeSlot, canAdd, canDuplicate,
-  onSelectSlot, onAddSlot, onMoveSlot, onDuplicateSlot, onRemoveSlot, onDropFiles,
+  onSelectSlot, onActivateSlot, onAddSlot, onMoveSlot, onDuplicateSlot, onRemoveSlot, onDropFiles,
+  onRenamePattern, onExportPattern, continuousLfo, onContinuousLfoChange,
 }) {
   const stripRef = useRef(null);
   const dragSource = useRef(null);
   const focusAfterEdit = useRef(false);
   const contextEdited = useRef(false);
+  const renameFromMenu = useRef(null);
   const [dragged, setDragged] = useState(null);
   const [dropTarget, setDropTarget] = useState(null);
+  const [renaming, setRenaming] = useState(null);
   const tabStop = Number.isInteger(selectedSlot) && selectedSlot >= 0 && selectedSlot < playlist.length ? selectedSlot : 0;
+  const renameSlot = renaming
+    ? (playlist[renaming.index] === renaming.pattern ? renaming.index : playlist.indexOf(renaming.pattern))
+    : -1;
 
   function slotButton(index) {
     return stripRef.current?.querySelector('[data-sequence-slot="' + index + '"]');
@@ -47,8 +55,10 @@ export default memo(function PatternSequence({
   useLayoutEffect(() => {
     dragSource.current = null;
     focusAfterEdit.current = false;
+    renameFromMenu.current = null;
     setDragged(null);
     setDropTarget(null);
+    setRenaming(null);
   }, [projectVersion]);
 
   useLayoutEffect(() => {
@@ -95,7 +105,22 @@ export default memo(function PatternSequence({
     editAndFocus(edit);
   }
 
+  function afterMenu(event, index) {
+    if (contextEdited.current) event.preventDefault();
+    contextEdited.current = false;
+    const pending = renameFromMenu.current;
+    if (pending?.index !== index) return;
+    event.preventDefault();
+    renameFromMenu.current = null;
+    endDrag();
+    setRenaming(pending);
+  }
+
   function startDrag(event, source) {
+    if (renameSlot >= 0) {
+      event.preventDefault();
+      return;
+    }
     event.dataTransfer.effectAllowed = source === 'add' ? 'copy' : 'move';
     event.dataTransfer.setData(SEQUENCE_DRAG_TYPE, String(source));
     dragSource.current = source;
@@ -109,6 +134,7 @@ export default memo(function PatternSequence({
   }
 
   function sourceOf(event) {
+    if (renameSlot >= 0) return null;
     if (dragSource.current !== null) return dragSource.current;
     return Array.from(event.dataTransfer.types).includes('Files') ? 'files' : null;
   }
@@ -142,7 +168,7 @@ export default memo(function PatternSequence({
     if (!allowedAt(source, gap)) return;
 
     if (source === 'files') {
-      const files = Array.from(event.dataTransfer.files).filter((file) => /\.pat$/i.test(file.name));
+      const files = Array.from(event.dataTransfer.files).filter((file) => isPatternFile(file.name));
       if (files.length) onDropFiles(files, gap);
     } else if (source === 'add') {
       editAndFocus(() => onAddSlot(gap));
@@ -155,6 +181,11 @@ export default memo(function PatternSequence({
     <section className="pattern-sequence" aria-labelledby="pattern-sequence-title">
       <div className="sequence-header">
         <h2 id="pattern-sequence-title">Pattern sequence</h2>
+        <label className="parameter-switch" title="Keep the LFO phase running across pattern changes">
+          <input type="checkbox" checked={Boolean(continuousLfo)}
+            onChange={(event) => onContinuousLfoChange(event.currentTarget.checked)} />
+          <span>Continuous LFO phase</span>
+        </label>
       </div>
 
       <ol className="sequence-slots" ref={stripRef} aria-label="Pattern order"
@@ -178,8 +209,8 @@ export default memo(function PatternSequence({
                     aria-keyshortcuts="Shift+F10"
                     title={label}
                     tabIndex={index === tabStop ? 0 : -1}
-                    draggable={playlist.length > 1}
-                    onClick={() => onSelectSlot(index)}
+                    draggable={renameSlot < 0 && playlist.length > 1}
+                    onClick={() => onActivateSlot(index)}
                     onKeyDown={(event) => navigate(event, index)}
                     onDragStart={(event) => startDrag(event, index)}
                     onDragEnd={endDrag}
@@ -191,11 +222,11 @@ export default memo(function PatternSequence({
                   <ContextMenu.Content
                     className="sequence-context-menu"
                     aria-label={'Actions for slot ' + (index + 1)}
-                    onCloseAutoFocus={(event) => {
-                      if (contextEdited.current) event.preventDefault();
-                      contextEdited.current = false;
-                    }}
+                    onCloseAutoFocus={(event) => afterMenu(event, index)}
                   >
+                    <ContextMenu.Item className="sequence-context-item" onSelect={() => {
+                      renameFromMenu.current = { index, pattern };
+                    }}>Rename</ContextMenu.Item>
                     <ContextMenu.Item className="sequence-context-item" disabled={!canDuplicate}
                       onSelect={() => editFromMenu(() => onDuplicateSlot(index))}>
                       Duplicate
@@ -207,6 +238,13 @@ export default memo(function PatternSequence({
                     <ContextMenu.Item className="sequence-context-item" disabled={index === playlist.length - 1}
                       onSelect={() => editFromMenu(() => onMoveSlot(index, index + 2))}>
                       Move later
+                    </ContextMenu.Item>
+                    <ContextMenu.Separator className="sequence-context-separator" />
+                    <ContextMenu.Item className="sequence-context-item" onSelect={() => onExportPattern(index, 'web')}>
+                      Save web pattern
+                    </ContextMenu.Item>
+                    <ContextMenu.Item className="sequence-context-item" onSelect={() => onExportPattern(index, 'legacy')}>
+                      Save legacy .pat
                     </ContextMenu.Item>
                     <ContextMenu.Separator className="sequence-context-separator" />
                     <ContextMenu.Item className="sequence-context-item" disabled={playlist.length <= 1}
@@ -228,7 +266,7 @@ export default memo(function PatternSequence({
             aria-label="Add blank pattern"
             title="Add blank pattern"
             disabled={!canAdd}
-            draggable={canAdd}
+            draggable={renameSlot < 0 && canAdd}
             onClick={() => editAndFocus(() => onAddSlot(playlist.length))}
             onDragStart={(event) => startDrag(event, 'add')}
             onDragEnd={endDrag}
@@ -237,6 +275,19 @@ export default memo(function PatternSequence({
           </button>
         </li>
       </ol>
+      {renameSlot >= 0 && (
+        <RenameDialog
+          title="Rename pattern"
+          label="Pattern name"
+          name={patterns[renaming.pattern]?.name}
+          placeholder={'Pattern ' + (renaming.pattern + 1)}
+          onRename={(name) => onRenamePattern(renameSlot, name)}
+          onClose={() => {
+            setRenaming(null);
+            slotButton(renameSlot)?.focus({ preventScroll: true });
+          }}
+        />
+      )}
     </section>
   );
 });

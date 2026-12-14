@@ -3,6 +3,7 @@ import workletUrl from '../synth-worklet.mjs?worker&url';
 
 const analyserSize = 1024;
 const stoppedPlayhead = { position: -1, quarter: -1 };
+const noDrumSamples = [];
 
 function closeConnection(connection) {
   if (!connection) return;
@@ -33,9 +34,16 @@ function syncProject(active, { project, resetRevision, patternLoopRevision }) {
   return reset && !keepPosition;
 }
 
-export function useAudioTransport(project, resetRevision, onError, patternLoopRevision) {
+function syncDrumSamples(active, samples) {
+  if (active.drumSamples === samples) return;
+  active.node.port.postMessage({ type: 'drum-samples', samples });
+  active.drumSamples = samples;
+}
+
+export function useAudioTransport(project, resetRevision, onError, patternLoopRevision, drumSamples = noDrumSamples) {
   const connection = useRef(null);
   const latest = useRef({ project, resetRevision, patternLoopRevision });
+  const latestDrumSamples = useRef(drumSamples);
   const pending = useRef(false);
   const running = useRef(false);
   const heldNote = useRef(null);
@@ -47,6 +55,12 @@ export function useAudioTransport(project, resetRevision, onError, patternLoopRe
   useLayoutEffect(() => {
     latest.current = { project, resetRevision, patternLoopRevision };
   }, [project, resetRevision, patternLoopRevision]);
+
+  useLayoutEffect(() => {
+    latestDrumSamples.current = drumSamples;
+    const active = connection.current;
+    if (active?.node) syncDrumSamples(active, drumSamples);
+  }, [drumSamples]);
 
   useEffect(() => {
     const active = connection.current;
@@ -190,6 +204,18 @@ export function useAudioTransport(project, resetRevision, onError, patternLoopRe
     getConnection().catch((error) => onError(error.message || 'Keyboard audio could not start.'));
   }, [getConnection, onError]);
 
+  const auditionDrum = useCallback(async (trackId) => {
+    try {
+      const active = await getConnection();
+      if (!active) return;
+      syncDrumSamples(active, latestDrumSamples.current);
+      syncProject(active, latest.current);
+      active.node.port.postMessage({ type: 'drum-audition', trackId });
+    } catch (error) {
+      onError(error.message || 'The drum sample could not play.');
+    }
+  }, [getConnection, onError]);
+
   const noteOn = useCallback(async ({ project, trackIndex, note, velocity }) => {
     if (!Number.isInteger(note) || note < 0 || note > 127) return;
     const held = { note };
@@ -220,6 +246,7 @@ export function useAudioTransport(project, resetRevision, onError, patternLoopRe
       const current = latest.current;
       active.clock = null;
       active.clockGeneration++;
+      syncDrumSamples(active, latestDrumSamples.current);
       active.node.port.postMessage({
         type: 'project', project: current.project, reset: true, clockGeneration: active.clockGeneration,
       });
@@ -237,5 +264,5 @@ export function useAudioTransport(project, resetRevision, onError, patternLoopRe
     }
   }, [getConnection, onError]);
 
-  return { playing, starting, ...playhead, analyser, play, stop, seek, readClock, prepareKeyboard, noteOn, noteOff };
+  return { playing, starting, ...playhead, analyser, play, stop, seek, readClock, prepareKeyboard, noteOn, noteOff, auditionDrum };
 }

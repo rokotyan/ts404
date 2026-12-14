@@ -21,6 +21,10 @@ Drag tiles to reorder them across rows. Drag **+** between tiles to insert a bla
 
 Use **+** in **Track effects** to add chorus, reverb, EQ, compressor, bitcrusher, or tremolo to the selected track. Signal flows through the effects in order. You can bypass, move, and remove each one. **Export WAV** renders one pass of the sequence, followed by the last pattern’s effects tail. **Save** downloads a versioned `.ts404` project containing the entire pattern bank and sequence, including tempo, synth patches, step subdivisions, and track effects.
 
+The **Drum Sampler** tab shares the pattern sequence, tempo, and transport with TS404. Add a sample track, load a mono or stereo one-shot, and click the steps for the selected pattern. Use **Step settings** to split a step and set each hit’s velocity. The kit, trim, tuning, and effects apply across the project. Each pattern has its own drum steps.
+
+The browser stores sample audio alongside the autosaved project. **Save** embeds the samples in the `.ts404` project. **Save web pattern** includes the drum tracks and samples used by that pattern. Windows `.pat` files carry the synth part. **Export WAV** mixes both instruments and includes drum tails.
+
 The browser engine reproduces the original timing, fixed-point oscillators and filters, envelope, distortion, and stereo delay for imported patterns. One full 44.1 kHz stereo cycle of each of the 16 supplied patterns matched the original executable's renderer sample for sample. The original exporter can omit part of the last stereo buffer. The web export writes the full cycle and an effects tail.
 
 Run `node compare-audio.mjs '303 Sequence.raw' '../303 Sequence.pat' --lag-ms 0` from the app directory to compare an original Windows RAW export with the web renderer. The report measures the samples in the shared portion of the two recordings.

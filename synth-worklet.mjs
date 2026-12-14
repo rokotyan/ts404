@@ -23,6 +23,14 @@ class TS404Processor extends AudioWorkletProcessor {
           this.pendingSeek = data;
           return;
         }
+        if (data.type === 'drum-samples') {
+          this.engine.setDrumSamples(data.samples);
+          return;
+        }
+        if (data.type === 'drum-audition') {
+          this.engine.auditionDrum(data.trackId);
+          return;
+        }
         if (data.type === 'project') {
           this.engine.setProject(data.project, {reset: Boolean(data.reset), keepPosition: Boolean(data.keepPosition)});
           this.clockGeneration = data.clockGeneration;
@@ -35,7 +43,7 @@ class TS404Processor extends AudioWorkletProcessor {
         }
         this.reportPosition();
       } catch (error) {
-        const audition = data.type === 'note-on' || data.type === 'note-off';
+        const audition = data.type === 'note-on' || data.type === 'note-off' || data.type === 'drum-audition';
         this.port.postMessage({type: 'error', message: error.message, ...(audition && {audition: true})});
       }
     };

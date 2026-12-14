@@ -111,6 +111,23 @@ button:hover:not(:disabled) { background-color: var(--field); border-color: var(
 }
 
 .brand { font: 800 2.22rem / 1 var(--mono); letter-spacing: -0.1em; white-space: nowrap; }
+.instrument-tabs {
+  display: flex;
+  gap: 16px;
+  padding-inline: var(--gutter);
+  border-bottom: 1px solid var(--divider);
+}
+.instrument-tabs button {
+  min-height: 39px;
+  padding: 6px 0 4px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  color: var(--muted);
+  font-weight: 650;
+}
+.instrument-tabs button:hover:not(:disabled) { color: var(--ink); background: transparent; }
+.instrument-tabs button[aria-selected='true'] { color: var(--ink); border-bottom-color: var(--accent); }
 .brand span { color: var(--accent); }
 .file-actions, .transport, .transport-buttons { display: flex; gap: 6px; align-items: center; }
 .file-actions { flex-wrap: wrap; }

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-export function useWavePreviews(project, patternIndex, trackIndex, showPattern) {
+export function useWavePreviews(project, patternIndex, trackIndex, showPattern, drumSamples, enabled = true) {
   const [results, setResults] = useState({});
   const worker = useRef(null);
   const serial = useRef(0);
@@ -27,6 +27,10 @@ export function useWavePreviews(project, patternIndex, trackIndex, showPattern) 
     };
   }, []);
 
+  useEffect(() => {
+    if (drumSamples) worker.current?.postMessage({ drumSamples });
+  }, [drumSamples]);
+
   const render = useCallback((mode, project, patternIndex, trackIndex) => {
     const id = ++serial.current;
     pending.current[mode] = { id, patternIndex, trackIndex };
@@ -36,10 +40,12 @@ export function useWavePreviews(project, patternIndex, trackIndex, showPattern) 
     return () => clearTimeout(timeout);
   }, []);
 
-  useEffect(() => render('note', project, patternIndex, trackIndex), [render, project, patternIndex, trackIndex]);
+  useEffect(() => {
+    if (enabled) return render('note', project, patternIndex, trackIndex);
+  }, [render, project, patternIndex, trackIndex, enabled]);
   useEffect(() => {
     if (showPattern) return render('pattern', project, patternIndex);
-  }, [render, project, patternIndex, showPattern]);
+  }, [render, project, patternIndex, showPattern, drumSamples]);
 
   return {
     notePreview: results.note?.patternIndex === patternIndex && results.note.trackIndex === trackIndex ? results.note : null,

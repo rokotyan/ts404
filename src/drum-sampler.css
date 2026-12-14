@@ -1,0 +1,98 @@
+.drum-sampler {
+  min-width: 0;
+  padding: 14px var(--gutter) 0;
+  border-bottom: 1px solid var(--divider);
+}
+
+.drum-sampler-header, .drum-sample-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-bottom: 10px;
+}
+.drum-sampler-header button { border-color: var(--accent-line); color: var(--accent); }
+.drum-empty { padding: 0 0 14px; color: var(--muted); }
+
+.drum-grid { overflow-x: auto; padding: 3px; margin: -3px; scrollbar-width: thin; }
+.drum-grid table {
+  width: 100%;
+  min-width: var(--drum-grid-min-width);
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 2px 4px;
+}
+.drum-track-column { width: 154px; }
+.drum-split-column { width: 108px; }
+.drum-grid :is(th, td) { padding: 0; }
+.drum-grid th { color: var(--muted); font-weight: 500; }
+.drum-grid thead th { text-align: center; font: 0.72rem var(--mono); }
+.drum-grid thead th:first-child { text-align: left; padding-inline-start: 6px; }
+.drum-grid th[aria-current='step'] { color: var(--accent); }
+.drum-grid [data-beat] { border-inline-start: 1px solid var(--divider); }
+.drum-grid th:first-child { position: sticky; inset-inline-start: 0; z-index: 1; background: var(--paper); }
+
+.drum-track-select {
+  display: grid;
+  width: 100%;
+  padding: 3px 6px;
+  text-align: left;
+  background: var(--paper);
+}
+.drum-track-select[aria-pressed='true'] { border-color: var(--ink); }
+.drum-track-select :is(span, small), .drum-filename { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.drum-track-select small, .drum-filename { color: var(--muted); font-size: 0.73rem; }
+.drum-grid tr[data-muted] .drum-track-select span { text-decoration: line-through; }
+
+.drum-step-parts { display: grid; padding-inline: 2px; }
+.drum-step-parts[data-split] { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px; }
+.drum-step {
+  min-width: 0;
+  min-height: 27px;
+  padding: 0;
+  border-color: var(--line);
+  background: var(--field);
+}
+.drum-step[aria-pressed='true'], .drum-step[aria-pressed='true']:hover {
+  background: color-mix(in srgb, var(--accent) var(--drum-hit-strength), var(--field));
+}
+.drum-step[aria-pressed='true']:hover { border-color: var(--accent); }
+.drum-step[data-editing] { border-color: var(--ink); }
+.drum-step[data-playing] { box-shadow: inset 0 -3px var(--accent-line); }
+.drum-step[aria-pressed='true'][data-playing] { box-shadow: inset 0 -3px var(--paper); }
+.drum-step:focus-visible { outline-offset: -2px; }
+
+.drum-editor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(216px, 0.38fr);
+  gap: 14px;
+  margin-block: 14px;
+}
+.drum-editor > section { min-width: 0; padding: 10px; border: 1px solid var(--line); }
+.drum-editor h3 { margin: 0; font-size: 0.97rem; font-weight: 650; overflow-wrap: anywhere; }
+.drum-sample-header > div { min-width: 0; }
+.drum-actions, .drum-controls, .drum-step-editor { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.drum-actions button, .drum-step-editor button { min-height: 29px; padding-inline: 8px; }
+.drum-actions button[aria-pressed='true'] { background: var(--ink); color: var(--paper); }
+.drum-controls { gap: 10px 17px; margin-top: 10px; }
+.drum-controls .knob { min-width: 43px; }
+.drum-step-editor { margin-top: 8px; align-items: end; }
+.drum-step-editor label { display: grid; gap: 3px; color: var(--muted); font-size: 0.75rem; }
+.drum-step-editor .select-trigger { min-width: 51px; color: var(--ink); }
+
+.drum-waveform { height: clamp(78px, 11vw, 130px); overflow: hidden; font-size: 0.84rem; }
+.drum-trim-region { position: absolute; inset: 0; pointer-events: none; }
+.drum-trim-region::before, .drum-trim-region::after {
+  position: absolute;
+  inset-block: 0;
+  content: '';
+  background: color-mix(in srgb, var(--field) 75%, transparent);
+}
+.drum-trim-region::before { inset-inline-start: 0; width: var(--drum-trim-start); border-inline-end: 1px solid var(--accent-line); }
+.drum-trim-region::after { inset-inline-end: 0; width: calc(100% - var(--drum-trim-end)); border-inline-start: 1px solid var(--accent-line); }
+.drum-sampler > .track-effect-rack { padding-inline: 0; border-top: 1px solid var(--line); border-bottom: 0; }
+
+@media (max-width: 640px) {
+  .drum-editor { grid-template-columns: minmax(0, 1fr); }
+}

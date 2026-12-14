@@ -80,7 +80,7 @@ const outputParameters = [
 ];
 const restPitchOption = { ...checkbox('followPitchOnRests', 'Follow pitch on rests'), defaultChecked: true };
 
-function KnobParameter({ label, labelPrefix, value, min, max, step, scale, display, onChange }) {
+export function KnobParameter({ label, labelPrefix, value, min, max, step, scale, display, onChange }) {
   const numericValue = Number.parseFloat(value);
   const inputValue = Number.isFinite(numericValue) ? Math.max(min, Math.min(max, numericValue)) : (min + max) / 2;
   const anchor = min < 0 && max > 0 ? 0 : undefined;

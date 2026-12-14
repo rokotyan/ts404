@@ -6,21 +6,47 @@ import PatternSequence from './PatternSequence.jsx';
 import PatternSources from './PatternSources.jsx';
 import WavePreview from './WavePreview.jsx';
 import KeyboardPanel from './KeyboardPanel.jsx';
+import DrumSampler from './DrumSampler.jsx';
 import { encodeLegacyPattern } from '../legacy-pattern.mjs';
 import { trackEffectsTail } from '../track-effects.mjs';
 import {
-  addImportedPatterns, addPattern, addVoice, bpmForPattern, changePatternTempo, createSession,
-  duplicatePatternSlot, duplicateVoice, engineProject, isPatternFile, maxPatterns, maxSongEntries, maxTracks, movePatternSlot,
+  addDrumTrack, addImportedPatterns, addPattern, addVoice, bpmForPattern, changePatternTempo, createSession,
+  drumStepsForPattern, duplicatePatternSlot, duplicateVoice, engineProject, isPatternFile, maxDrumTracks, maxPatterns, maxSongEntries, maxTracks, movePatternSlot,
   openProject, patchForPattern, patternExtension, projectExtension, quartersPerStep, removePatternSlot, removeVoice,
-  renamePattern, renameVoice, replacePattern, serializeProject, snapshotPattern,
-  setPatternVoices, setVoiceParameter, stepCount, toggleStepSubdivision,
+  removeDrumTrack, renamePattern, renameVoice, replacePattern, serializeProject, snapshotPattern,
+  setDrumStep, setPatternVoices, setVoiceParameter, stepCount, toggleStepSubdivision, updateDrumTrack,
 } from './project.mjs';
+import { drumSampleIds, importDrumSample, packDrumSamples, restoreDrumSample, unpackDrumSamples } from './drum-samples.js';
 import { useAudioTransport } from './useAudioTransport.js';
+import { useDrumSamples } from './useDrumSamples.js';
 import { restoreProjectAutosave, useProjectAutosave } from './useProjectAutosave.js';
 import { useWavePreviews } from './useWavePreviews.js';
 
 const Rack = memo(SynthRack);
 const intervals = [0, 3, 5, 7, 10, 12, 15, 19, 24];
+const instrumentTabs = [['ts404', 'TS404'], ['drums', 'Drum Sampler']];
+
+function InstrumentTabs({ value, onChange }) {
+  function navigate(event, index) {
+    const count = instrumentTabs.length;
+    const positions = { ArrowLeft: (index + count - 1) % count, ArrowRight: (index + 1) % count, Home: 0, End: count - 1 };
+    if (!Object.hasOwn(positions, event.key)) return;
+    const next = positions[event.key];
+    event.preventDefault();
+    onChange(instrumentTabs[next][0]);
+    event.currentTarget.parentElement.children[next].focus();
+  }
+
+  return (
+    <div className="instrument-tabs" role="tablist" aria-label="Instruments">
+      {instrumentTabs.map(([id, label], index) => (
+        <button key={id} id={'tab-' + id} type="button" role="tab" aria-controls={'panel-' + id}
+          aria-selected={id === value} tabIndex={id === value ? 0 : -1}
+          onClick={() => onChange(id)} onKeyDown={(event) => navigate(event, index)}>{label}</button>
+      ))}
+    </div>
+  );
+}
 
 function canTransposeNotes(steps, semitones) {
   return steps.every((step) => (step.substeps ?? [step]).every(({ note }) => {
@@ -71,7 +97,7 @@ function download(data, type, extension, title) {
   setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
 
-async function renderExport(project) {
+async function renderExport(project, drumSamples) {
   const worker = new Worker(new URL('../wav-worker.mjs', import.meta.url), { type: 'module' });
   try {
     const last = project.segments?.at(-1) ?? project;
@@ -80,40 +106,57 @@ async function renderExport(project) {
     return await new Promise((resolve, reject) => {
       worker.onmessage = ({ data }) => data.error ? reject(new Error(data.error)) : resolve(data.buffer);
       worker.onerror = () => reject(new Error('The WAV renderer could not start.'));
-      worker.postMessage({ project, tail });
+      worker.postMessage({ project, tail, drumSamples });
     });
   } finally {
     worker.terminate();
   }
 }
 
+async function openWithDrumSamples(filename, bytes) {
+  const { sampleAssets, ...project } = openProject(filename, bytes);
+  const samples = await unpackDrumSamples(sampleAssets, project.drumTracks);
+  return { project, samples };
+}
+
+function restoredStatus(message, samples) {
+  return samples.some((sample) => sample.memoryOnly)
+    ? { message: message + '. Browser sample storage is unavailable. Use Save for a portable copy.', error: true }
+    : { message, error: false };
+}
+
 export default function App() {
-  const [{ session, trackIndex, slotIndex, revision }, setEditor] = useState(createEditor);
+  const [{ session, trackIndex, slotIndex, revision, importStatus }, setEditor] = useState(createEditor);
   const [theme, setTheme] = useState(() => document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light');
   const [projectVersion, setProjectVersion] = useState(0);
   const [status, setStatus] = useState({ message: '', error: false });
   const [exporting, setExporting] = useState(false);
   const [playbackMode, setPlaybackMode] = useState('sequence');
+  const [instrument, setInstrument] = useState('ts404');
+  const [drumTrackId, setDrumTrackId] = useState(null);
   const [waveMode, setWaveMode] = useState('note');
   const [keyboardMode, setKeyboardMode] = useState(false);
   const [recordingTarget, setRecordingTarget] = useState(null);
   const inputRef = useRef(null);
   const importVersion = useRef(0);
   const patternImports = useRef(new Map());
+  const drumImports = useRef(new Map());
 
   const { playlist } = session;
   const patternIndex = playlist[slotIndex];
   const sequenceProject = useMemo(() => engineProject(session, session.playlist), [session]);
   const selectedProject = useMemo(() => engineProject(session, [patternIndex]), [session, patternIndex]);
-  const { notePreview, patternPreview } = useWavePreviews(selectedProject, patternIndex, trackIndex, waveMode === 'pattern');
   const sequenceRevision = revision + ':sequence';
   const patternRevision = revision + ':pattern:' + patternIndex;
   const previewing = playbackMode === 'pattern';
   const reportError = useCallback((message) => setStatus({ message, error: true }), []);
+  const { assets, drumSamples, rememberSamples } = useDrumSamples(session.drumTracks, reportError);
+  const { notePreview, patternPreview } = useWavePreviews(selectedProject, patternIndex, trackIndex,
+    instrument === 'ts404' && waveMode === 'pattern', drumSamples, instrument === 'ts404');
   useProjectAutosave({ session, slotIndex, trackIndex }, reportError);
   const audio = useAudioTransport(previewing ? selectedProject : sequenceProject,
-    previewing ? patternRevision : sequenceRevision, reportError, previewing ? revision : null);
-  const { play, stop: stopAudio, seek, playing, starting, noteOn, noteOff, readClock, prepareKeyboard } = audio;
+    previewing ? patternRevision : sequenceRevision, reportError, previewing ? revision : null, drumSamples);
+  const { play, stop: stopAudio, seek, playing, starting, noteOn, noteOff, readClock, prepareKeyboard, auditionDrum } = audio;
   const editedPattern = session.patterns[patternIndex];
   const { voices, wavetable, wavetables } = patchForPattern(session, patternIndex);
   const steps = editedPattern.tracks[trackIndex];
@@ -128,6 +171,8 @@ export default function App() {
   const availableSlots = Math.min(maxPatterns - session.patterns.length, maxSongEntries - playlist.length);
   const recording = recordingTarget?.patternIndex === patternIndex && recordingTarget.trackIndex === trackIndex
     && recordingTarget.revision === revision;
+  const selectedDrumTrack = session.drumTracks.find(({ id }) => id === drumTrackId) ?? session.drumTracks.at(-1);
+  const drumLanes = Object.fromEntries(session.drumTracks.map(({ id }) => [id, drumStepsForPattern(session, patternIndex, id)]));
 
   const stop = useCallback(() => {
     setRecordingTarget(null);
@@ -151,6 +196,10 @@ export default function App() {
   }, [playing, recording, recordingTarget, starting]);
 
   useEffect(() => () => noteOff(), [noteOff, patternIndex, projectVersion, trackIndex]);
+
+  useEffect(() => {
+    if (importStatus) setStatus(importStatus);
+  }, [importStatus]);
 
   useLayoutEffect(() => {
     const root = document.documentElement;
@@ -188,58 +237,77 @@ export default function App() {
     try {
       const bytes = await read();
       if (!currentRequest()) return;
-      const imported = openProject(filename, bytes);
-      setEditor((current) => {
-        const next = replacePattern(current.session, targetIndex, imported);
-        const editing = current.session.playlist[current.slotIndex] === targetIndex;
-        return {
-          ...current,
-          session: next,
-          trackIndex: editing ? Math.min(current.trackIndex, imported.voices.length - 1) : current.trackIndex,
-          revision: current.revision + 1,
-        };
-      });
+      const { project: imported, samples } = await openWithDrumSamples(filename, bytes);
+      if (!currentRequest()) return;
+      rememberSamples(samples);
       let message = 'Loaded ' + filename + ' · ' + imported.bpm + ' BPM';
       if (imported.patterns.length > 1) message += ' · First pattern in the file’s playback order';
-      setStatus({ message, error: false });
+      setEditor((current) => {
+        try {
+          const next = replacePattern(current.session, targetIndex, imported);
+          const editing = current.session.playlist[current.slotIndex] === targetIndex;
+          return {
+            ...current,
+            session: next,
+            trackIndex: editing ? Math.min(current.trackIndex, patchForPattern(next, targetIndex).voices.length - 1) : current.trackIndex,
+            revision: current.revision + 1,
+            importStatus: restoredStatus(message, samples),
+          };
+        } catch (error) {
+          return { ...current, importStatus: { message: error.message, error: true } };
+        }
+      });
     } catch (error) {
       if (currentRequest()) reportError(error.message || 'The pattern could not be opened.');
     }
-  }, [reportError]);
+  }, [rememberSamples, reportError]);
 
   const dropPatterns = useCallback(async (files, gap) => {
     if (availableSlots <= 0) return;
     const version = importVersion.current;
     const results = await Promise.allSettled(files.slice(0, availableSlots)
-      .map(async (file) => openProject(file.name, await file.arrayBuffer())));
+      .map(async (file) => openWithDrumSamples(file.name, await file.arrayBuffer())));
     if (version !== importVersion.current) return;
 
-    const imports = results.flatMap((result) => result.status === 'fulfilled' ? [result.value] : []);
-    if (!imports.length) {
+    const loaded = results.flatMap((result) => result.status === 'fulfilled' ? [result.value] : []);
+    if (!loaded.length) {
       reportError(results[0]?.reason?.message || 'These patterns could not be opened.');
       return;
     }
+    const imports = loaded.map(({ project }) => project);
+    const samples = loaded.flatMap((entry) => entry.samples);
+    rememberSamples(samples);
     setEditor((current) => {
-      const at = Math.min(gap, current.session.playlist.length);
-      const next = addImportedPatterns(current.session, imports, at);
-      return next === current.session ? current : selectSlot(current, at, next);
+      if (current.session.playlist !== playlist) {
+        return { ...current, importStatus: { message: 'The sequence changed while the files were loading. Drop them again to choose their position.', error: true } };
+      }
+      try {
+        const next = addImportedPatterns(current.session, imports, gap);
+        const added = next.playlist.length - playlist.length;
+        if (!added) return current;
+        const skipped = files.length - added;
+        const message = 'Added ' + (added === 1 ? imports[0].title : added + ' patterns')
+          + (skipped ? ' · ' + skipped + ' skipped' : '');
+        return { ...selectSlot(current, gap, next), importStatus: restoredStatus(message, samples) };
+      } catch (error) {
+        return { ...current, importStatus: { message: error.message, error: true } };
+      }
     });
-    const skipped = files.length - imports.length;
-    const message = 'Added ' + (imports.length === 1 ? imports[0].title : imports.length + ' patterns')
-      + (skipped ? ' · ' + skipped + ' skipped' : '');
-    setStatus({ message, error: false });
-  }, [availableSlots, reportError]);
+  }, [availableSlots, playlist, rememberSamples, reportError]);
 
-  function replaceSession(next, message) {
+  function replaceSession(next, message, samples = []) {
     importVersion.current++;
     patternImports.current.clear();
+    drumImports.current.clear();
+    setDrumTrackId(null);
     setRecordingTarget(null);
+    rememberSamples(samples);
     setEditor((current) => ({
       session: next.playlist.length ? next : { ...next, playlist: [0] },
       trackIndex: 0, slotIndex: 0, revision: current.revision + 1,
     }));
     setProjectVersion((value) => value + 1);
-    setStatus({ message, error: false });
+    setStatus(restoredStatus(message, samples));
   }
 
   function newProject() {
@@ -253,9 +321,9 @@ export default function App() {
     const version = ++importVersion.current;
     patternImports.current.clear();
     try {
-      const next = openProject(file.name, await file.arrayBuffer());
+      const { project: next, samples } = await openWithDrumSamples(file.name, await file.arrayBuffer());
       if (version !== importVersion.current) return;
-      replaceSession(next, 'Loaded ' + file.name);
+      replaceSession(next, 'Loaded ' + file.name, samples);
     } catch (error) {
       if (version === importVersion.current) reportError(error.message || 'The project could not be opened.');
     }
@@ -270,9 +338,14 @@ export default function App() {
     else loadSession(file);
   }
 
-  function saveProject() {
-    download(serializeProject(session), 'application/json', projectExtension, session.title);
-    setStatus({ message: 'Project saved.', error: false });
+  async function saveProject() {
+    try {
+      const samples = await packDrumSamples(session.drumTracks, assets);
+      download(serializeProject(session, undefined, samples), 'application/json', projectExtension, session.title);
+      setStatus({ message: 'Project saved.', error: false });
+    } catch (error) {
+      reportError(error.message || 'The project could not be saved.');
+    }
   }
 
   function renamePatternSlot(slot, name) {
@@ -282,7 +355,7 @@ export default function App() {
     });
   }
 
-  function exportPatternSlot(slot, mode) {
+  async function exportPatternSlot(slot, mode) {
     const index = session.playlist[slot];
     if (index === undefined) return;
     const snapshot = snapshotPattern(session, index);
@@ -303,9 +376,11 @@ export default function App() {
             && !window.confirm('Save a Windows .pat? The original synthesizer will approximate some of this pattern’s sound settings.')) return;
         download(buffer, 'application/octet-stream', '.pat', snapshot.title);
       } else {
-        download(serializeProject(snapshot), 'application/json', patternExtension, snapshot.title);
+        const samples = await packDrumSamples(snapshot.drumTracks, assets);
+        download(serializeProject(snapshot, undefined, samples), 'application/json', patternExtension, snapshot.title);
       }
-      setStatus({ message: 'Saved ' + snapshot.title, error: false });
+      const synthOnly = mode === 'legacy' && snapshot.drumTracks?.length;
+      setStatus({ message: 'Saved ' + snapshot.title + (synthOnly ? ' · Windows .pat contains the TS404 part' : ''), error: false });
     } catch (error) {
       reportError(error.message || 'The pattern could not be saved.');
     }
@@ -315,13 +390,70 @@ export default function App() {
     setExporting(true);
     setStatus({ message: 'Rendering WAV…', error: false });
     try {
-      const buffer = await renderExport(sequenceProject);
+      const segments = sequenceProject.segments ?? [sequenceProject];
+      const pendingSamples = drumSampleIds(session.drumTracks.filter((track) => !track.muted && track.volume > 0
+        && track.trimEnd > track.trimStart && segments.some(({ drumSteps }) => drumSteps?.[track.id]?.some((step) => (
+          Array.isArray(step) ? step.some((velocity) => velocity > 0) : step > 0
+        )))));
+      const loaded = new Map(drumSamples.map((sample) => [sample.id, sample]));
+      const samples = await Promise.all(pendingSamples.map(async (id) => {
+        const { sampleRate, channels } = loaded.get(id) ?? await restoreDrumSample(id);
+        return { id, sampleRate, channels };
+      }));
+      const buffer = await renderExport(sequenceProject, samples);
       download(buffer, 'audio/wav', '.wav', session.title);
       setStatus({ message: 'WAV exported.', error: false });
     } catch (error) {
       reportError(error.message || 'WAV export failed.');
     } finally {
       setExporting(false);
+    }
+  }
+
+  function chooseInstrument(value) {
+    setInstrument(value);
+    if (value === 'drums') {
+      setRecordingTarget(null);
+      noteOff();
+    }
+  }
+
+  function addDrum() {
+    setEditor((current) => ({ ...current, session: addDrumTrack(current.session) }));
+    setDrumTrackId(null);
+  }
+
+  function editDrum(id, updates) {
+    setEditor((current) => ({ ...current, session: updateDrumTrack(current.session, id, updates) }));
+  }
+
+  function removeDrum(id) {
+    drumImports.current.delete(id);
+    setEditor((current) => ({ ...current, session: removeDrumTrack(current.session, id) }));
+  }
+
+  function editDrumStep(id, stepIndex, step) {
+    setEditor((current) => ({
+      ...current,
+      session: setDrumStep(current.session, current.session.playlist[current.slotIndex], id, stepIndex, step),
+    }));
+  }
+
+  async function loadDrumSample(id, file) {
+    const version = importVersion.current;
+    const request = Symbol();
+    drumImports.current.set(id, request);
+    const currentRequest = () => version === importVersion.current && drumImports.current.get(id) === request;
+    try {
+      const sample = await importDrumSample(file);
+      if (!currentRequest()) return;
+      rememberSamples([sample]);
+      editDrum(id, { sampleId: sample.id, trimStart: 0, trimEnd: 1 });
+      setStatus(restoredStatus('Loaded ' + sample.name, [sample]));
+    } catch (error) {
+      if (currentRequest()) reportError(error.message || 'The drum sample could not be loaded.');
+    } finally {
+      if (currentRequest()) drumImports.current.delete(id);
     }
   }
 
@@ -613,61 +745,84 @@ export default function App() {
         onExportPattern={exportPatternSlot}
       />
 
-      <StepSequencer
-        title={editedPattern.name ?? (patternIndex === 0 ? session.title : '')}
-        steps={steps}
-        activeStep={activeStep}
-        activeQuarter={audio.quarter}
-        voices={voices}
-        trackIndex={trackIndex}
-        canAddTrack={voices.length < maxTracks}
-        onTrackChange={selectTrack}
-        onAddTrack={newTrack}
-        onRenameTrack={renameTrack}
-        onDuplicateTrack={duplicateTrack}
-        onRemoveTrack={removeTrack}
-        keyboardMode={keyboardMode}
-        onToggleKeyboard={toggleKeyboard}
-        onToggleMute={toggleMute}
-        onStepChange={editStep}
-        onToggleSplit={toggleStepSplit}
-        onShift={shiftSteps}
-        canTransposeDown={canTransposeNotes(steps, -1)}
-        canTransposeUp={canTransposeNotes(steps, 1)}
-        onTranspose={transposeNotes}
-        onRandomize={randomizeSteps}
-      />
+      <InstrumentTabs value={instrument} onChange={chooseInstrument} />
 
-      <KeyboardPanel
-        enabled={keyboardMode}
-        recording={recording}
-        starting={starting}
-        onRecord={toggleRecording}
-        onNoteOn={playKeyboardNote}
-        onNoteOff={noteOff}
-      />
+      <div id="panel-ts404" role="tabpanel" aria-labelledby="tab-ts404" hidden={instrument !== 'ts404'}>
+        <StepSequencer
+          title={editedPattern.name ?? (patternIndex === 0 ? session.title : '')}
+          steps={steps}
+          activeStep={activeStep}
+          activeQuarter={audio.quarter}
+          voices={voices}
+          trackIndex={trackIndex}
+          canAddTrack={voices.length < maxTracks}
+          onTrackChange={selectTrack}
+          onAddTrack={newTrack}
+          onRenameTrack={renameTrack}
+          onDuplicateTrack={duplicateTrack}
+          onRemoveTrack={removeTrack}
+          keyboardMode={keyboardMode}
+          onToggleKeyboard={toggleKeyboard}
+          onToggleMute={toggleMute}
+          onStepChange={editStep}
+          onToggleSplit={toggleStepSplit}
+          onShift={shiftSteps}
+          canTransposeDown={canTransposeNotes(steps, -1)}
+          canTransposeUp={canTransposeNotes(steps, 1)}
+          onTranspose={transposeNotes}
+          onRandomize={randomizeSteps}
+        />
 
-      <Rack
-        voices={voices}
-        trackIndex={trackIndex}
-        bpm={selectedProject.bpm}
-        notePreview={notePreview}
-        wavetable={wavetable}
-        wavetables={wavetables}
-        onParameterChange={editParameter}
-        onEffectsChange={changeEffects}
-      />
-      <WavePreview
-        mode={waveMode}
-        onModeChange={setWaveMode}
-        output={waveMode === 'note' ? notePreview : patternPreview}
-        trackIndex={trackIndex}
-        patternIndex={patternIndex}
-        playlist={playlist}
-        previewing={previewing}
-        playing={playing}
-        readClock={audio.readClock}
-      />
+        <KeyboardPanel
+          enabled={keyboardMode && instrument === 'ts404'}
+          recording={recording}
+          starting={starting}
+          onRecord={toggleRecording}
+          onNoteOn={playKeyboardNote}
+          onNoteOff={noteOff}
+        />
+
+        <Rack
+          voices={voices}
+          trackIndex={trackIndex}
+          bpm={selectedProject.bpm}
+          notePreview={notePreview}
+          wavetable={wavetable}
+          wavetables={wavetables}
+          onParameterChange={editParameter}
+          onEffectsChange={changeEffects}
+        />
+        <WavePreview
+          mode={waveMode}
+          onModeChange={setWaveMode}
+          output={waveMode === 'note' ? notePreview : patternPreview}
+          trackIndex={trackIndex}
+          patternIndex={patternIndex}
+          playlist={playlist}
+          previewing={previewing}
+          playing={playing && instrument === 'ts404'}
+          readClock={audio.readClock}
+        />
+      </div>
+
+      <div id="panel-drums" role="tabpanel" aria-labelledby="tab-drums" hidden={instrument !== 'drums'}>
+        <DrumSampler
+          tracks={session.drumTracks}
+          lanes={drumLanes}
+          assets={assets}
+          selectedTrackId={selectedDrumTrack?.id}
+          activeStep={activeStep}
+          activeQuarter={audio.quarter}
+          onSelectTrack={setDrumTrackId}
+          onAddTrack={addDrum}
+          onRemoveTrack={removeDrum}
+          onUpdateTrack={editDrum}
+          onLoadSample={loadDrumSample}
+          onAudition={auditionDrum}
+          onEditStep={editDrumStep}
+          canAddTrack={session.drumTracks.length < maxDrumTracks}
+        />
+      </div>
 
       <footer className="instrument-footer">
         <p id="status" role="status" aria-live="polite" data-error={status.error}>{status.message}</p>

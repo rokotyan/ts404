@@ -1,4 +1,5 @@
 import { EnvelopeRamp, readEnvelopeCurve } from './envelope-curve.mjs';
+import { DrumSampler, drumRenderTail } from './drum-sampler.mjs';
 import { LegacyDelay, LegacyVoice } from './legacy-voice.mjs';
 import { normalizeTrackEffects, TrackEffectChain } from './track-effects.mjs';
 
@@ -236,15 +237,20 @@ function normalizeProject(project, sampleRate, continuousLfo = project?.continuo
   const tables = [0, 1].map(index => normalizeTable(project?.wavetables?.[index]) ?? table);
   const sources = Array.isArray(project?.voices) ? project.voices : [];
   const voices = sources.slice(0, MAX_VOICES).map(source => normalizeVoice(source ?? {}, sampleRate, bpm, tables, continuousLfo));
+  const drumSteps = project?.drumSteps;
+  const drumStepCount = Object.values(drumSteps ?? {}).reduce((total, lane) => (
+    Array.isArray(lane) ? Math.max(total, Math.min(lane.length, MAX_STEPS)) : total
+  ), 0);
 
   return {
     bpm,
     master: number(project?.master ?? project?.masterVolume, 0.8, 0, 1),
     voices,
+    drumSteps,
     hasLegacyVoices: voices.some((voice) => voice.legacySettings),
     hasSubsteps: voices.some((voice) => voice.steps.some(substepsOf)),
     modernVoiceCount: voices.filter((voice) => !voice.legacySettings).length,
-    steps: Math.max(1, ...voices.map(voice => voice.steps.length)),
+    steps: Math.max(1, drumStepCount, ...voices.map(voice => voice.steps.length)),
   };
 }
 
@@ -758,7 +764,7 @@ export class SynthEngine {
   beginBaseStep(previousEvents, elapsed = 0) {
     const quarterLength = this.samplesPerStep / QUARTERS_PER_STEP;
     this.quarter = Math.min(QUARTERS_PER_STEP - 1, Math.floor(elapsed / quarterLength));
-    this.hasActiveSubsteps = false;
+    this.hasActiveSubsteps = this.drumSampler?.beginStep(this.project.drumSteps, this.step, this.quarter, elapsed, quarterLength) ?? false;
     this.activeSubsteps.length = 0;
     if (!this.project.hasSubsteps && !previousEvents && elapsed === 0) {
       for (const voice of this.voices) voice.beginStep(this.step, this.samplesPerStep);
@@ -786,6 +792,7 @@ export class SynthEngine {
 
   beginNextQuarter() {
     this.quarter++;
+    this.drumSampler?.beginQuarter(this.project.drumSteps, this.step, this.quarter);
     const frames = Math.ceil(this.samplesToStep - this.quarterEnd());
     for (let index = 0; index < this.activeSubsteps.length && index < this.voices.length; index++) {
       if (!this.activeSubsteps[index]) continue;
@@ -798,7 +805,7 @@ export class SynthEngine {
     }
   }
 
-  render(left, right) {
+  render(left, right, mixFrame) {
     const level = this.project.master * 0.75 / Math.sqrt(Math.max(1, this.project.modernVoiceCount));
     const nativeMaster = Math.round(this.project.master * 256);
 
@@ -858,6 +865,7 @@ export class SynthEngine {
       } else {
         left[frame] = clamp((leftOutput + rightOutput) * 0.5, -1, 1);
       }
+      mixFrame?.(left, right, frame, leftOutput, rightOutput);
     }
   }
 }
@@ -865,6 +873,9 @@ export class SynthEngine {
 class PlaybackEngine {
   constructor(sampleRate, project) {
     this.engine = new SynthEngine(sampleRate, {voices: []});
+    this.drumSampler = new DrumSampler(sampleRate);
+    this.engine.drumSampler = this.drumSampler;
+    this.mixDrumFrame = this.mixDrumFrame.bind(this);
     const transitionFrames = Math.round(sampleRate * PATTERN_TRANSITION_SECONDS);
     this.outgoingLeft = new Float32Array(transitionFrames);
     this.outgoingRight = new Float32Array(transitionFrames);
@@ -902,6 +913,14 @@ class PlaybackEngine {
 
   get voices() {
     return this.engine.voices;
+  }
+
+  setDrumSamples(samples) {
+    this.drumSampler.setSamples(samples);
+  }
+
+  auditionDrum(trackId, velocity) {
+    return this.drumSampler.audition(trackId, velocity);
   }
 
   setProject(project, {reset = false, keepPosition = false} = {}) {
@@ -947,6 +966,8 @@ class PlaybackEngine {
     this.continuousLfo = continuousLfo;
     this.steps = offset;
     this.framesPerCycle = frames;
+    if (cursor || restart) this.drumSampler.fadeOut();
+    this.drumSampler.setConfig(project?.drums);
     if (cursor) {
       this.moveToStep(cursor.step, cursor.progress, cursor.cycle);
       return;
@@ -972,8 +993,9 @@ class PlaybackEngine {
     this.remaining = first.length;
   }
 
-  stop() {
+  stop({preserveDrumTail = false} = {}) {
     this.engine.stop();
+    if (!preserveDrumTail) this.drumSampler.fadeOut();
     this.sequenceCycle = 0;
   }
 
@@ -1013,6 +1035,7 @@ class PlaybackEngine {
       destination += stepInPattern;
       progress = liveProgress;
     }
+    this.drumSampler.fadeOut();
     this.moveToStep(destination, progress);
   }
 
@@ -1078,10 +1101,34 @@ class PlaybackEngine {
     }
   }
 
-  render(left, right, onChunk) {
-    if (this.segments.length === 1 || !this.playing) {
+  mixDrumFrame(left, right, frame, synthLeft, synthRight) {
+    const transitioning = this.transitionFrame < this.outgoingLeft.length;
+    if (transitioning) this.blendTransition(left, right, frame, 1);
+    this.drumSampler.renderFrame();
+    const drumLeft = this.drumSampler.left;
+    const drumRight = this.drumSampler.right;
+    if (right) {
+      if (drumLeft) left[frame] = clamp((transitioning ? left[frame] : synthLeft) + drumLeft, -1, 1);
+      if (drumRight) right[frame] = clamp((transitioning ? right[frame] : synthRight) + drumRight, -1, 1);
+    } else if (drumLeft || drumRight) {
+      const synth = transitioning ? left[frame] : (synthLeft + synthRight) * 0.5;
+      left[frame] = clamp(synth + (drumLeft + drumRight) * 0.5, -1, 1);
+    }
+  }
+
+  renderChunk(left, right) {
+    if (this.drumSampler.active) {
+      // Drum voices bypass the synth transition and mix once per transport sample.
+      this.engine.render(left, right, this.mixDrumFrame);
+    } else {
       this.engine.render(left, right);
       this.blendTransition(left, right, 0, left.length);
+    }
+  }
+
+  render(left, right, onChunk) {
+    if (this.segments.length === 1 || !this.playing) {
+      this.renderChunk(left, right);
       onChunk?.(0, left.length, this.engine.project.hasLegacyVoices);
       return;
     }
@@ -1090,9 +1137,8 @@ class PlaybackEngine {
       if (this.remaining <= 0) this.advance();
       const size = Math.min(left.length - offset, Math.ceil(this.remaining));
       const end = offset + size;
-      if (offset === 0 && end === left.length) this.engine.render(left, right);
-      else this.engine.render(left.subarray(offset, end), right?.subarray(offset, end));
-      this.blendTransition(left, right, offset, size);
+      if (offset === 0 && end === left.length) this.renderChunk(left, right);
+      else this.renderChunk(left.subarray(offset, end), right?.subarray(offset, end));
       onChunk?.(offset, size, this.engine.project.hasLegacyVoices);
       this.remaining -= size;
       offset = end;
@@ -1104,11 +1150,14 @@ export function createPlaybackEngine(sampleRate, project = createProject()) {
   return new PlaybackEngine(sampleRate, project);
 }
 
-export function renderWav(project, {sampleRate = 44100, loops = 1, tail = 0} = {}) {
+export function renderWav(project, {sampleRate = 44100, loops = 1, tail = 0, drumSamples, includeDrumTail = true} = {}) {
   const rate = Math.round(sampleRate);
   const engine = createPlaybackEngine(rate, project);
+  engine.setDrumSamples(drumSamples);
   const loopCount = Math.round(number(loops, 1, 1, 16));
-  const tailFrames = Math.round(number(tail, 0, 0, 12) * rate);
+  const drumTail = includeDrumTail ? drumRenderTail(project, drumSamples) : 0;
+  const tailSeconds = Math.min(12, Math.max(number(tail, 0, 0, 12), drumTail));
+  const tailFrames = Math.round(tailSeconds * rate);
   const musicFrames = Math.ceil(engine.framesPerCycle * loopCount);
   const frames = musicFrames + tailFrames;
   const pcmBytes = frames * 4;
@@ -1143,7 +1192,7 @@ export function renderWav(project, {sampleRate = 44100, loops = 1, tail = 0} = {
   }
 
   while (position < frames) {
-    if (position === musicFrames) engine.stop();
+    if (position === musicFrames) engine.stop({preserveDrumTail: true});
     const boundary = position < musicFrames ? musicFrames : frames;
     const size = Math.min(left.length, boundary - position);
     engine.render(left.subarray(0, size), right.subarray(0, size), writeChunk);

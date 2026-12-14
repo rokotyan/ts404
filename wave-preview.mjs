@@ -68,7 +68,8 @@ function isolateNote({ segment, voice, event, step, quarter }, trackIndex) {
   const voices = segment.voices.map((track, index) => index === trackIndex
     ? { ...track, gateLength, steps: [{ note, gate: true, glide: false, accent: event.accent }] }
     : { ...track, muted: true, effects: [], delay: { ...track.delay, mix: 0 }, steps: [rest] });
-  return { project: { ...segment, voices }, note, tail, frameLimit: frames + Math.round(tail * sampleRate) };
+  const { drums: _drums, drumSteps: _drumSteps, ...synth } = segment;
+  return { project: { ...synth, voices }, note, tail, frameLimit: frames + Math.round(tail * sampleRate) };
 }
 
 function waveform(buffer, { frameLimit, showLevels = false } = {}) {
@@ -110,9 +111,10 @@ function waveform(buffer, { frameLimit, showLevels = false } = {}) {
   return { duration: frames / sampleRate, peaks, ...(levels && { levels }) };
 }
 
-export function renderWavePreview(project, { mode, trackIndex }) {
+export function renderWavePreview(project, { mode, trackIndex, drumSamples }) {
   if (mode === 'pattern') {
-    return { ...waveform(renderWav(project, { sampleRate }), { showLevels: true }), note: null, step: null, quarter: null };
+    const audio = renderWav(project, { sampleRate, drumSamples, includeDrumTail: false });
+    return { ...waveform(audio, { showLevels: true }), note: null, step: null, quarter: null };
   }
   if (mode !== 'note') throw new RangeError('Choose a note or pattern waveform.');
 
